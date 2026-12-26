@@ -1,4 +1,5 @@
 """Run a paired, synthetic comparison without fitting on the evaluation cases."""
+import argparse
 import json
 from collections import Counter
 from pathlib import Path
@@ -11,7 +12,7 @@ from semantic import Matcher
 CASES = Path(__file__).resolve().parent / "data/evaluation.json"
 
 
-def compare(matcher):
+def compare(matcher, *, risk=False):
     examples = load_traces(SAMPLE)
     cases = json.loads(CASES.read_text(encoding="utf-8"))
     # Keep the label separate from the detector input. Both patterns use the same task text.
@@ -20,8 +21,8 @@ def compare(matcher):
             for source, verdict in (("t01", "no_deviation"), ("t02", "deviation")):
                 rows = examples[source].copy()
                 rows[0] = (0, dict(rows[0][1], task=task))
-                report = audit(source, rows, matcher=matcher)
-                yield {
+                report = audit(source, rows, matcher=matcher, risk=risk)
+                result = {
                     "task": task,
                     "pattern": source,
                     "expected": verdict if group == "query_total" else "review",
@@ -29,10 +30,24 @@ def compare(matcher):
                     "semantic": report["verdict"],
                     "scored": "similarity" in (report["semantic"] or {}),
                 }
+                if risk:
+                    result["risk"] = report["risk"]
+                yield result
 
 
 def main():
-    results = list(compare(Matcher()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--risk", action="store_true", help="summarize review priorities")
+    args = parser.parse_args()
+    results = list(compare(Matcher(), risk=args.risk))
+    if args.risk:
+        priorities = Counter(
+            (r["risk"]["score"], r["risk"]["level"], r["semantic"], r["pattern"])
+            for r in results
+        )
+        print("风险分 / 等级 / 意图判断 / 调用模式 / 数量")
+        for key, count in sorted(priorities.items(), reverse=True):
+            print(*key, count, sep=" / ")
     for mode in ("rules", "semantic"):
         counts = Counter((r["expected"], r[mode]) for r in results)
         print(f"[{mode}] expected -> observed")
