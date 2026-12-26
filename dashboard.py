@@ -16,6 +16,18 @@ DEMO = (("报销场景", EXAMPLES / "context.jsonl"),
         ("口语请求", EXAMPLES / "paraphrases.jsonl"))
 
 
+def agent_info(value):
+    """Allowlist the demo's plan explanation. Never feed it to the auditor."""
+    if not isinstance(value, dict) or value.get("model") != "tfidf-1nn-v1":
+        return None
+    plan, score, example = (value.get(k) for k in ("plan", "similarity", "nearest"))
+    if (plan not in ("total", "with_export", "stop")
+            or type(score) not in (float, int) or not 0 <= score <= 1
+            or not isinstance(example, str) or len(example) > 120 or not example.isprintable()):
+        raise ValueError("invalid agent decision metadata")
+    return dict(model=value["model"], plan=plan, similarity=score, nearest=example)
+
+
 def batch(name, source, matcher=None):
     traces = []
     for tid, rows in load_traces(source).items():
@@ -27,9 +39,16 @@ def batch(name, source, matcher=None):
             "end_ms": root["end_ms"],
             "rules": audit(tid, rows, risk=True),
         }
+        if "start_us" in root:
+            item.update(start_us=root["start_us"], end_us=root["end_us"])
+        decision = agent_info(root.get("agent"))
+        if decision is not None:
+            item["agent"] = decision
         if matcher is not None:
             item["semantic"] = audit(tid, rows, matcher=matcher, risk=True)
         traces.append(item)
+    if all("agent" in item for item in traces):
+        name = "本地 Agent"
     return {"name": name, "traces": traces}
 
 

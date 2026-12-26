@@ -140,6 +140,13 @@ footer b{font-weight:400;margin-left:4px}
 .meta{gap:6px 12px;border-top:1px solid var(--line);margin-top:16px;padding-top:15px;font-size:13px}
 .meta>span:nth-child(odd){color:var(--muted)}
 .meta>span:nth-child(even){margin-right:16px;overflow-wrap:anywhere}
+.decision,.run-info{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;background:#efedff;
+  color:#53499b;padding:12px 16px;border-radius:10px;font-size:13px;overflow-wrap:anywhere}
+.decision{margin-top:14px}
+.run-info{margin-bottom:18px}
+.decision b,.run-info b{color:#403995}
+.decision span:last-child,.run-info span{color:#565a78}
+@media(max-width:1050px){.failed-call{display:none}}
 .section-pad,.review-grid{margin-top:18px}
 .section-pad h2,.evidence-caption{min-width:0}
 .panel-title .primary{flex:none}
