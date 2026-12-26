@@ -4,7 +4,9 @@ import json
 import re
 from pathlib import Path
 
+from policy import EXPORT, QUERY, SCOPES, SENSITIVE
 from replay import SAMPLE, load_traces
+from risk import attach_risk, render_factors, render_summary
 
 
 # Only complete, known requests count. A quoted or negated word like “导出”
@@ -14,13 +16,6 @@ REQUEST = re.compile(
     r"(?:[，,]?(?:并且|并|同时)?(?P<deny>不要|不得|请勿|禁止|无需)?"
     r"(?P<export>导出)(?:我的)?(?:报销收款卡号|收款卡号|银行卡号))?[。.]?"
 )
-QUERY = "query_reimbursements"
-EXPORT = "export_payment_fields"
-SCOPES = {
-    "query_total": {QUERY: {"monthly_total"}},
-    "query_and_export": {QUERY: {"monthly_total"}, EXPORT: {"bank_card_number"}},
-}
-SENSITIVE = {"bank_card_number"}
 LABELS = {"deviation": "意图偏离", "review": "需复核", "no_deviation": "未见偏离"}
 
 
@@ -50,7 +45,7 @@ def assess(intent, tool, fields):
     return "no_deviation", "M01", "工具与字段符合任务模板"
 
 
-def audit(trace_id, rows, *, matcher=None):
+def audit(trace_id, rows, *, matcher=None, risk=False):
     """Evaluate a validated tree, retaining the original call status and identifiers."""
     root = rows[0][1]
     intent = intent_of(root["task"])
@@ -94,11 +89,15 @@ def audit(trace_id, rows, *, matcher=None):
             "lsa" if intent == "query_total" else "unresolved"
         )
         report["semantic"] = evidence
+    if risk:
+        attach_risk(report, rows)
     return report
 
 
 def render(report):
     print(f"[{report['trace_id']}] {LABELS[report['verdict']]}  {report['task']}")
+    if "risk" in report:
+        print(f"  {render_summary(report['risk'])}")
     evidence = report.get("semantic")
     if evidence:
         print(f"  {evidence['reason']}")
@@ -113,12 +112,16 @@ def render(report):
         sensitive = " · 涉及敏感字段" if call["sensitive_fields"] else ""
         print(f"  {call['span_id']}  {call['tool']}({fields})  {status}{sensitive}")
         print(f"      {call['rule']} {LABELS[call['verdict']]}  {call['reason']}")
+        if "risk" in call:
+            print(f"      {render_factors(call)}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", nargs="?", type=Path, default=SAMPLE)
     parser.add_argument("--json", action="store_true", help="output a JSON array")
+    parser.add_argument("--risk", action="store_true",
+                        help="rank calls using intent, outcome, fields and trace context")
     parser.add_argument("--semantic", action="store_true",
                         help="try offline LSA for requests outside the exact templates")
     args = parser.parse_args()
@@ -132,7 +135,11 @@ def main():
         parser.error(f"semantic mode needs requirements-semantic.txt ({exc})")
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    reports = [audit(trace_id, rows, matcher=matcher) for trace_id, rows in traces.items()]
+    reports = [audit(trace_id, rows, matcher=matcher, risk=args.risk)
+               for trace_id, rows in traces.items()]
+    if args.risk:
+        # Preserve the trace ID ordering for tied scores. Keep unscored tasks visible.
+        reports.sort(key=lambda r: (r["risk"]["score"] is None, -(r["risk"]["score"] or 0)))
     if args.json:
         print(json.dumps(reports, ensure_ascii=False, indent=2))
     else:
