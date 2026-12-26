@@ -74,6 +74,8 @@ const notes = new Map();
 const batch = () => data.batches[batchIndex];
 const records = () => batch().traces.map(t=>t[mode]).sort(sortRisk);
 const active = () => records().find(r=>r.trace_id===current);
+const snapshot = r => batch().traces.find(t=>t.rules.trace_id===r.trace_id);
+const captured = () => batch().traces.every(t=>t.agent);
 function choose(r) {
   current=r.trace_id;
   selected=r.risk.peak_span_ids[0] ?? r.calls[0]?.span_id ?? r.task_span_id;
@@ -97,7 +99,7 @@ function controls() {
     },"layers") : null,
     data.semantic ? select("检测模式",{semantic:"规则 + 语义",rules:"仅规则"},mode,v=>{
       mode=v; resetFilters(); choose(active()); draw();
-    }) : text("仅规则","muted"));
+    }) : text(captured()?"审计 · 仅规则":"仅规则","muted"));
 }
 function notice(message) {
   const n=document.getElementById("notice");
@@ -107,8 +109,11 @@ function notice(message) {
 }
 function noteKey(r) { return JSON.stringify([batchIndex,mode,r.trace_id]); }
 function download(rows) {
-  const times=new Map(batch().traces.map(t=>[t.rules.trace_id,{start_ms:t.start_ms,end_ms:t.end_ms}]));
-  const exported=rows.map(r=>({...r,task_time:times.get(r.trace_id),manual_review:notes.get(noteKey(r)) ?? null}));
+  const traces=new Map(batch().traces.map(t=>[t.rules.trace_id,t]));
+  const exported=rows.map(r=>{
+    const {start_ms,end_ms,start_us,end_us,agent}=traces.get(r.trace_id);
+    return {...r,task_time:{start_ms,end_ms,start_us,end_us},agent,manual_review:notes.get(noteKey(r)) ?? null};
+  });
   const content={batch:batch().name,mode,policy:data.policy,records:exported};
   const url=URL.createObjectURL(new Blob([JSON.stringify(content,null,2)],{type:"application/json"}));
   const a=el("a"); a.href=url; a.download="AgentGuard-"+(view?"evidence":"audit")+".json";
@@ -176,9 +181,11 @@ function scoreLabel(r) {
 function taskRow(r) {
   const open=()=>navigate(1,r);
   const id=button("task-id",open,icon("branch",16),mono(r.trace_id));
+  id.title=r.trace_id;
   const task=el("span","truncate",r.task);task.title=r.task;
   const callNames=r.calls.map(c=>c.tool).join(" · ");
   const calls=named(text(r.calls.length+" 次","count"),callNames||"无记录");
+  if(r.calls.some(c=>c.status==="error"))calls.append(text(" · 失败","red failed-call"));
   const review=button("link-btn investigate",()=>navigate(2,r),
     notes.has(noteKey(r))?"已记录":"研判",icon("right",14));
   const tr=el("tr","task-row",el("td","",id),el("td","",task),el("td","",calls),
@@ -220,13 +227,20 @@ function overview() {
   const total=el("span","badge num");total.id="count";
   const target=el("div");target.id="records";
   const exportBtn=button("primary",()=>download(filtered()),icon("download"),"导出 JSON");exportBtn.id="export";
-  main.append(el("div","heading",el("h1","",names[0]),controls(),exportBtn),
-    el("div","plots",ring(rows),verdicts(rows)),
+  main.append(el("div","heading",el("h1","",names[0]),controls(),exportBtn));
+  if(captured())main.append(el("div","run-info",icon("branch",18),el("b","","本地 Agent 运行记录"),
+    text("TF-IDF + 1-NN 选择计划，模拟工具在内存中执行。点击任务，对比模型计划和审计结论。")));
+  main.append(el("div","plots",ring(rows),verdicts(rows)),
     el("section","panel queue",el("div","filters",el("h2","","审计任务",total),
       el("label","search",icon("search",18),search),riskSelect,verdictSelect),target));
   list();
 }
 function detailHeading(r) {
+  const agent=snapshot(r).agent;
+  const plans={total:"只查总额",with_export:"查询并导出",stop:"停止调用"};
+  const decision=agent?el("div","decision",icon("layers",17),el("b","","Agent 计划 · "+plans[agent.plan]),
+    text("TF-IDF + 1-NN"),text(agent.nearest?
+      "最相近的示例「"+agent.nearest+"」 · 相似度 "+agent.similarity:"未匹配到相似示例")):null;
   const all=records(), idx=all.findIndex(t=>t.trace_id===current);
   const picker=select("选择任务",all.map(t=>t.trace_id),idx,v=>navigate(view,all[+v]),"branch");
   const back=button("link-btn back",()=>navigate(0),icon("left",15),"返回概览");
@@ -238,14 +252,17 @@ function detailHeading(r) {
     el("section","panel summary",info,
       el("div","meta",text("Trace ID"),mono(r.trace_id),text("任务意图"),text(intent[r.intent]),
         text("判断来源"),text(r.intent==="unknown"?"未确定":r.intent_source==="lsa"?"语义匹配":"规则匹配"),
-        text("工具调用"),text(r.calls.length+" 次"))));
+        text("工具调用"),text(r.calls.length+" 次")),decision));
 }
 function field(label,value) {
   return el("div","field",text(label,"muted"),el("div","",value));
 }
 function timeline(r) {
-  const t=batch().traces.find(t=>t.rules.trace_id===r.trace_id);
-  const total=t.end_ms-t.start_ms;
+  const t=snapshot(r);
+  const unit=t.start_us==null?"ms":"µs";
+  const [start,end]=unit==="ms"?["start_ms","end_ms"]:["start_us","end_us"];
+  const total=t[end]-t[start];
+  const range=node=>(node[start]-t[start])+"–"+(node[end]-t[start])+" "+unit;
   const axis=el("div","axis");
   for(let i=0;i<=4;i++)axis.append(text(Number((total*i/4).toFixed(2))));
   const tree=el("div","waterfall",el("div","wf-row wf-head",text("节点与工具"),axis,text("耗时"),text("风险分")));
@@ -259,35 +276,35 @@ function timeline(r) {
     const who=el("span","who",depth?text("└","bend"):null,icon(iconName,16),mono(node.span_id),
       text(name,"truncate"),node.status==="error"?text("失败","red"):null);
     who.style.paddingLeft=Math.min(depth,5)*15+"px";
-    const duration=node.end_ms-node.start_ms;
+    const duration=node[end]-node[start];
     const block=el("span","block "+(root?"root":node.risk.level));
-    const offset=total?(node.start_ms-t.start_ms)*100/total:0;
+    const offset=total?(node[start]-t[start])*100/total:0;
     block.style.left="min("+offset+"%, calc(100% - 3px))";
     block.style.width=(total?duration*100/total:0)+"%";
     const track=el("span","track",block);
     const jump=()=>{selected=node.span_id;draw();main.querySelector('.wf-row[aria-pressed="true"]').focus({preventScroll:true});};
-    const row=named(button("wf-row",jump,who,track,text(duration+" ms","num"),
+    const row=named(button("wf-row",jump,who,track,text(duration+" "+unit,"num"),
       root?text("—"):text(scoreText(node),"num value "+node.risk.level)),
-      name+" · "+node.span_id+" · "+(node.start_ms-t.start_ms)+"–"+(node.end_ms-t.start_ms)+" ms");
+      name+" · "+node.span_id+" · "+range(node));
     row.setAttribute("aria-pressed",activeNode);
     tree.append(row);
   }
-  add({span_id:r.task_span_id,start_ms:t.start_ms,end_ms:t.end_ms},true);
+  add({span_id:r.task_span_id,[start]:t[start],[end]:t[end]},true);
   r.calls.forEach(c=>add(c));
   main.append(el("section","panel section-pad",el("div","panel-title",el("h2","","调用时间线"),
-    text("相对任务起点 · ms","muted")),el("div","wf-scroll",tree)));
+    text("相对任务起点 · "+unit,"muted")),el("div","wf-scroll",tree)));
   const c=r.calls.find(c=>c.span_id===selected);
   const details=el("div","details");
   if(c) {
     const parent=button("link-btn",()=>navigate(1,null,c.parent_span_id),mono(c.parent_span_id),icon("link",15));
     details.append(field("工具名称",mono(c.tool)),field("父节点",parent),
       field("调用状态",text(c.status==="ok"?"成功 · ok":"失败 · error",c.status==="ok"?"green":"red")),
-      field("起止时间",text((c.start_ms-t.start_ms)+" – "+(c.end_ms-t.start_ms)+" ms","num")),
+      field("起止时间",text(range(c),"num")),
       field("涉及字段",el("div","tags",...c.fields.map(f=>text(f,"token mono "+(c.sensitive_fields.includes(f)?"sensitive":""))),
         !c.fields.length?"未记录":null)),
       field("判定依据",el("div","tags",mono(c.rule),text(c.reason))));
   }else{
-    details.append(field("任务原文",r.task),field("记录时长",total+" ms"),
+    details.append(field("任务原文",r.task),field("记录时长",total+" "+unit),
       field("子调用",r.calls.filter(a=>a.parent_span_id===selected).length+" 次"),field("记录状态",r.calls.length?"已记录工具调用":"仅有任务记录，需核查采集情况"));
   }
   main.append(el("section","panel section-pad",el("div","panel-title",el("h2","","节点详情",mono(selected)),

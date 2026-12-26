@@ -129,6 +129,35 @@ class BrowserTests(unittest.TestCase):
                 self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
                 self.assertTrue(p.locator("h1").is_visible())
 
+    def test_live_agent_capture_to_evidence(self):
+        dest = self.tmp / "capture"
+        subprocess.run([sys.executable, ROOT / "agent_demo.py", "--output-dir", dest],
+                       check=True, stdout=subprocess.DEVNULL)
+        source, = dest.glob("run-*/traces.jsonl")
+        spans = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(spans), 11)
+        p = self.page
+        p.goto(source.with_name("AgentGuard.html").as_uri())
+        self.assertIn("本地 Agent", p.locator(".run-info").inner_text())
+        self.assertEqual(p.locator(".task-row .score b").all_text_contents(), ["75", "60", "15", "0"])
+        p.locator(".task-id").first.click()
+        self.assertIn("不要导出", p.locator(".task-original").inner_text())
+        self.assertIn("查询并导出", p.locator(".decision").inner_text())
+        self.assertIn("µs", p.locator(".details").inner_text())
+        p.get_by_text("查看研判").click()
+        record, = self.export()["records"]
+        root, query, export = [s for s in spans if s["trace_id"] == record["trace_id"]]
+        self.assertEqual(record["task_time"]["end_us"], root["end_us"])
+        self.assertEqual(record["agent"], root["agent"])
+        self.assertEqual([c["start_us"] for c in record["calls"]],
+                         [query["start_us"], export["start_us"]])
+        self.assertEqual(record["risk"]["score"], 75)
+        self.assertNotIn("SYNTHETIC-CARD", json.dumps(record))
+        p.set_viewport_size({"width": 320, "height": 750})
+        for i in range(3):
+            p.locator("nav button").nth(i).click()
+            self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), 320)
+
     def test_custom_report_pagination_and_literal_text(self):
         task = '</script><b id="sample">示例</b>'
         source = self.tmp / "traces.jsonl"

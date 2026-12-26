@@ -3,6 +3,7 @@ from bisect import bisect_left
 from collections import defaultdict
 
 from policy import EXPORT, HIGH, MEDIUM, POINTS, POLICY_VERSION, QUERY
+from replay import interval
 
 
 LEVEL_NAMES = {"low": "低", "medium": "中", "high": "高", "unscored": "证据不足"}
@@ -25,9 +26,10 @@ def _read_index(calls):
     reads = defaultdict(list)
     for call in calls:
         if call["tool"] == QUERY and call["status"] == "ok":
+            start, end = interval(call)
             for field in call["sensitive_fields"]:
                 reads[call["parent_span_id"], field].append(
-                    (call["end_ms"], call["start_ms"], call["span_id"])
+                    (end, start, call["span_id"])
                 )
     for items in reads.values():
         items.sort()
@@ -37,7 +39,7 @@ def _read_index(calls):
 def _preceding_read(call, reads):
     # A read ending at export start is eligible only if it started earlier.
     # Do not manufacture an order for simultaneous zero-duration spans.
-    start = call["start_ms"]
+    start, _ = interval(call)
     candidates = []
     for field in call["sensitive_fields"]:
         items = reads.get((call["parent_span_id"], field), ())
@@ -66,9 +68,12 @@ def _score_call(call, ancestor, reads):
         prior = _preceding_read(call, reads)
         if prior:
             (end, _, source), field = prior
+            gap = interval(call)[0] - end
+            if "start_us" in call:
+                gap = gap / 1000 if gap % 1000 else gap // 1000
             factors.append(_factor(
                 "C02", "同一父节点下，较早完成的查询也记录了该敏感字段",
-                related_span_id=source, field=field, gap_ms=call["start_ms"] - end,
+                related_span_id=source, field=field, gap_ms=gap,
             ))
     score = sum(factor["points"] for factor in factors)
     return {"score": score, "level": level(score), "factors": factors}
@@ -82,6 +87,8 @@ def attach_risk(report, rows):
         span = spans[call["span_id"]]
         for key in ("parent_span_id", "start_ms", "end_ms"):
             call[key] = span[key]
+        if "start_us" in span:
+            call["start_us"], call["end_us"] = interval(span)
 
     reads = _read_index(calls)
     # replay.reconstruct emits every parent before its children.
