@@ -50,10 +50,16 @@ def assess(intent, tool, fields):
     return "no_deviation", "M01", "工具与字段符合任务模板"
 
 
-def audit(trace_id, rows):
+def audit(trace_id, rows, *, matcher=None):
     """Evaluate a validated tree, retaining the original call status and identifiers."""
     root = rows[0][1]
     intent = intent_of(root["task"])
+    evidence = None
+    if matcher is not None and intent == "unknown":
+        evidence = matcher.match(root["task"])
+        # A semantic match may suggest a read-only query, never an export.
+        if evidence["accepted"] and evidence["candidate"] == "query_total":
+            intent = "query_total"
     calls = []
     for _, span in rows[1:]:
         verdict, rule, reason = assess(intent, span["tool"], span["fields"])
@@ -74,7 +80,7 @@ def audit(trace_id, rows):
         verdict = "review"
     else:
         verdict = "no_deviation"
-    return {
+    report = {
         "trace_id": trace_id,
         "task_span_id": root["span_id"],
         "task": root["task"],
@@ -83,10 +89,22 @@ def audit(trace_id, rows):
         "calls": calls,
         "notes": [] if calls else ["没有工具调用记录，无法比对"],
     }
+    if matcher is not None:
+        report["intent_source"] = "rules" if evidence is None else (
+            "lsa" if intent == "query_total" else "unresolved"
+        )
+        report["semantic"] = evidence
+    return report
 
 
 def render(report):
     print(f"[{report['trace_id']}] {LABELS[report['verdict']]}  {report['task']}")
+    evidence = report.get("semantic")
+    if evidence:
+        print(f"  {evidence['reason']}")
+        if "similarity" in evidence:
+            print(f"  候选 {evidence['candidate']}  相似度 {evidence['similarity']:.4f}"
+                  f"  与次选的差值 {evidence['margin']:.4f}")
     for note in report["notes"]:
         print(f"  {note}")
     for call in report["calls"]:
@@ -101,12 +119,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", nargs="?", type=Path, default=SAMPLE)
     parser.add_argument("--json", action="store_true", help="output a JSON array")
+    parser.add_argument("--semantic", action="store_true",
+                        help="try offline LSA for requests outside the exact templates")
     args = parser.parse_args()
+    matcher = None
     try:
         traces = load_traces(args.file)
+        if args.semantic:
+            from semantic import Matcher
+            matcher = Matcher()
+    except ImportError as exc:
+        parser.error(f"semantic mode needs requirements-semantic.txt ({exc})")
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    reports = [audit(trace_id, rows) for trace_id, rows in traces.items()]
+    reports = [audit(trace_id, rows, matcher=matcher) for trace_id, rows in traces.items()]
     if args.json:
         print(json.dumps(reports, ensure_ascii=False, indent=2))
     else:
