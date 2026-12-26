@@ -1,0 +1,156 @@
+"""Optional offline acceptance tests. Run separately with Playwright and Chromium."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def generate(dest, *args):
+    subprocess.run([sys.executable, ROOT / "dashboard.py", *args, "-o", dest],
+                   check=True, stdout=subprocess.DEVNULL)
+    return dest.as_uri()
+
+
+class BrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.tmp = Path(directory.name)
+        cls.url = generate(cls.tmp / "demo.html", "--semantic")
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        cls.browser = pw.chromium.launch(executable_path=os.getenv("AGENTGUARD_CHROMIUM"),
+                                         args=["--disable-gpu"])
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.page = p = self.browser.new_page(offline=True)
+        self.addCleanup(p.close)
+        p.set_default_timeout(4000)
+        self.errors = []
+        p.on("pageerror", lambda exc: self.errors.append(str(exc)))
+        p.on("request", lambda req: self.errors.append(req.url)
+             if req.url.startswith(("http:", "https:")) else None)
+        p.goto(self.url)
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def export(self):
+        with self.page.expect_download() as download:
+            self.page.locator(".heading .primary").click()
+        return json.loads(download.value.path().read_text(encoding="utf-8"))
+
+    def test_overview_filters_search_sort_and_export(self):
+        p = self.page
+        self.assertEqual(p.locator(".legend-row b").all_text_contents(), ["4", "2", "2", "1"])
+        self.assertEqual(p.locator(".stat strong").all_text_contents(), ["5", "2", "2"])
+        p.locator("#help").click()
+        p.get_by_label("关闭").click()
+        p.locator(".sort-btn").click()
+        self.assertEqual(p.locator(".task-id").first.inner_text(), "normal")
+        p.locator(".legend-row").first.click()
+        self.assertEqual(p.locator(".task-row").count(), 4)
+        p.get_by_label("搜索任务").fill("SEquenCE")
+        self.assertEqual([r["trace_id"] for r in self.export()["records"]], ["sequence"])
+        p.get_by_label("筛选判定").select_option("review")
+        self.assertTrue(p.locator("#export").is_disabled())
+        p.get_by_text("清除筛选").click()
+        p.locator(".stat.review").click()
+        self.assertEqual(p.locator(".task-row").count(), 2)
+        p.get_by_label("筛选风险").select_option("unscored")
+        p.locator(".investigate").click()
+        self.assertIn("暂不评分", p.locator(".factors").inner_text())
+        self.assertIsNone(self.export()["records"][0]["risk"]["score"])
+
+    def test_linked_node_and_score_breakdown(self):
+        p = self.page
+        p.get_by_text("sequence", exact=True).click()
+        active = p.locator(".wf-row[aria-pressed=true] .mono")
+        self.assertEqual(active.inner_text(), "s3")
+        p.get_by_text("查看研判").click()
+        self.assertEqual(p.locator(".factor b").all_text_contents(), ["+45", "+15", "+15", "+15"])
+        self.assertIn("相隔 10 ms", p.locator(".related").inner_text())
+        p.locator(".related").click()
+        self.assertEqual(active.inner_text(), "s2")
+        self.assertIn("bank_card_number", p.locator(".details").inner_text())
+        p.locator(".details button").click()
+        self.assertEqual(active.inner_text(), "s1")
+        p.get_by_label("选择任务").select_option(label="nested")
+        self.assertEqual(active.inner_text(), "s3")
+        self.assertEqual(p.locator(".details button").inner_text(), "s2")
+        p.get_by_text("查看研判").click()
+        self.assertIn("C01", p.locator(".factors").inner_text())
+        p.get_by_label("选择任务").select_option(label="overlap")
+        self.assertEqual(p.locator(".number strong").inner_text(), "75")
+        self.assertEqual(p.locator(".related").count(), 0)
+        p.get_by_label("选择节点").select_option("0")
+        self.assertIn("s2", p.locator(".facts-label").inner_text())
+
+    def test_manual_review_is_per_mode_and_temporary(self):
+        p = self.page
+        p.get_by_label("场景数据").select_option("1")
+        row = p.locator(".task-row").filter(has_text="p02")
+        self.assertIn("75", row.inner_text())
+        row.locator(".investigate").click()
+        self.assertIn("相似度", p.locator(".semantic").inner_text())
+        p.get_by_label("人工结论").select_option("verify")
+        p.get_by_label("研判备注").fill("核对工具记录")
+        record, = self.export()["records"]
+        self.assertEqual(record["trace_id"], "p02")
+        self.assertEqual(record["manual_review"]["note"], "核对工具记录")
+        self.assertEqual(record["manual_review"]["result"], "verify")
+        p.get_by_text("返回概览").click()
+        p.get_by_label("检测模式").select_option("rules")
+        self.assertIn("50", row.inner_text())
+        self.assertIn("需复核", row.inner_text())
+        self.assertTrue(all(r["manual_review"] is None for r in self.export()["records"]))
+        p.get_by_label("检测模式").select_option("semantic")
+        row.locator(".investigate").click()
+        self.assertEqual(p.get_by_label("研判备注").input_value(), "核对工具记录")
+        p.reload()
+        p.get_by_label("场景数据").select_option("1")
+        self.assertTrue(all(r["manual_review"] is None for r in self.export()["records"]))
+
+    def test_viewports(self):
+        p = self.page
+        for width in (320, 390, 768, 1024, 1440):
+            p.set_viewport_size({"width": width, "height": 850})
+            for i in range(3):
+                p.locator("nav button").nth(i).click()
+                self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
+                self.assertTrue(p.locator("h1").is_visible())
+
+    def test_custom_report_pagination_and_literal_text(self):
+        task = '</script><b id="sample">示例</b>'
+        source = self.tmp / "traces.jsonl"
+        with source.open("w", encoding="utf-8") as out:
+            for i in range(12):
+                common = dict(trace_id=f"test-{i:02d}", start_ms=10, end_ms=10)
+                print(json.dumps(dict(common, kind="task", task=task, span_id="a",
+                                      parent_span_id=None)), file=out)
+                print(json.dumps(dict(common, kind="tool", tool="constructor", fields=["field"],
+                                      status="ok", span_id="b", parent_span_id="a")), file=out)
+        p = self.page
+        p.goto(generate(self.tmp / "custom.html", source))
+        self.assertEqual(p.locator("#sample").count(), 0)
+        self.assertEqual(p.locator(".task-row").count(), 10)
+        p.get_by_label("下一页").click()
+        self.assertEqual(p.locator(".task-row").count(), 2)
+        self.assertEqual(len(self.export()["records"]), 12)
+        p.get_by_label("搜索任务").fill("field")
+        p.locator(".task-id").first.click()
+        self.assertEqual(p.locator("h3").inner_text(), task)
+        self.assertIn("constructor", p.locator(".details").inner_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
