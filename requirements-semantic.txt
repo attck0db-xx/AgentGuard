@@ -1,0 +1,2 @@
+# Optional CPU-only semantic mode. The original rule engine uses the standard library.
+scikit-learn>=1.4,<2
