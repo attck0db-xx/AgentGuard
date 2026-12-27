@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from detect import audit
 from policy import HIGH, MEDIUM, POLICY_VERSION
@@ -78,6 +79,21 @@ def build_html(source=None, *, semantic=False, comparison=None):
             .replace("__JS__", script).replace("__DATA__", payload))
 
 
+def write_report_file(dest, text):
+    """Publish a complete file or leave the previous report untouched."""
+    if dest.is_symlink() or dest.resolve().is_relative_to(UI.resolve()):
+        raise ValueError("choose a regular output file outside the UI source directory")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stream = NamedTemporaryFile("w", dir=dest.parent, encoding="utf-8", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(text)
+        temp.replace(dest)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, nargs="?", help="sanitized JSONL, defaults to demos")
@@ -90,11 +106,8 @@ def main():
     try:
         if args.file and dest.exists() and dest.samefile(args.file):
             parser.error("output cannot be the input file")
-        if dest.resolve().is_relative_to(UI.resolve()):
-            parser.error("choose an output outside the UI source directory")
         html = build_html(args.file, semantic=args.semantic)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(html, encoding="utf-8")
+        write_report_file(dest, html)
     except ImportError as exc:
         parser.error(f"semantic mode needs requirements-semantic.txt ({exc})")
     except (OSError, ValueError) as exc:

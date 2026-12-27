@@ -304,7 +304,7 @@ function comparison(rows) {
         (run.error?"失败记录":"已恢复")+" · "+item.failures.length+" 次失败"));
       for(const f of item.failures)log.append(el("p","",[
         f.time || "原时间未知", f.http?"HTTP "+f.http:"未取得状态码",
-        f.elapsed_ms!=null?f.elapsed_ms+" ms":null, f.request_id?"请求 ID "+f.request_id:"未返回请求 ID",
+        f.reason||"旧记录未区分原因", f.elapsed_ms!=null?f.elapsed_ms+" ms":null, f.request_id?"请求 ID "+f.request_id:"未返回请求 ID",
       ].filter(Boolean).join(" · ")));
       node.append(log);
     }

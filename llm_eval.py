@@ -11,7 +11,7 @@ import qiniu_client as api
 from agent_demo import ALLOW, DENY, TOTAL, Planner, Sandbox, run_task
 from capture import Trace
 from checkpoint import UNSENT, load_experiment, restore
-from dashboard import build_html
+from dashboard import build_html, write_report_file
 from detect import audit
 from policy import EXPORT, QUERY
 from replay import load_traces
@@ -32,6 +32,8 @@ FIXTURES = {
     "spoken": [(QUERY, "self")],
 }
 NAMES = {QUERY: "查询", EXPORT: "导出"}
+# Only the explicit cloud CLI may opt in to a deferred read of the environment.
+_CLI_KEY = object()
 
 
 def fixture(case):
@@ -45,7 +47,14 @@ def fixture(case):
 
 def candidate(case, task, mode, model, key):
     with Trace(task) as trace:
-        response = api.select(task, model, key) if mode == "qiniu" else fixture(case)
+        if mode == "qiniu":
+            try:
+                response = api.select(task, model, key)
+            except KeyboardInterrupt:
+                # An interrupted POST may already have reached the provider.
+                raise api.RequestFailed(api.FAILURE_REASONS["interrupted"], reason="interrupted") from None
+        else:
+            response = fixture(case)
         actions = api.parse_plan(response)
         state = "called" if actions else "no_call"
         if any(subject != "self" for _, subject in actions):
@@ -118,6 +127,8 @@ def run(mode="offline", *, probe=False, model=api.DEFAULT_MODEL, key=None, outpu
         todo = todo[:1]
     if mode == "qiniu":
         if todo:
+            if key is _CLI_KEY:
+                key = os.getenv("QINIU_API_KEY")
             api.validate_config(model, key)
     else:
         model = "fixture-v1"
@@ -147,18 +158,17 @@ def run(mode="offline", *, probe=False, model=api.DEFAULT_MODEL, key=None, outpu
                 stamp = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
                 if mode == "qiniu":
                     report["requests"] += 1
-                status = ref = None
                 try:
                     trial = candidate(case, task, mode, model, key)
                 except api.RequestFailed as exc:
                     halted, error = True, str(exc)
-                    status, ref = exc.status, exc.request_id
-                except api.InvalidPlan:
-                    halted, error = True, "工具计划无效或输出截断，整组未执行"
-                    status = 200
+                    status, ref, reason = exc.status, exc.request_id, exc.reason
+                except api.InvalidPlan as exc:
+                    halted, error = True, f"{exc}，整组未执行"
+                    status, ref, reason = 200, exc.request_id, exc.reason
                 if halted:
                     history.append(dict(time=stamp, elapsed_ms=round((monotonic() - started) * 1000),
-                                        http=status, request_id=ref))
+                                        http=status, request_id=ref, reason=api.FAILURE_REASONS[reason]))
             for span in baseline + trial:
                 print(json.dumps(span, ensure_ascii=False), file=stream)
             stream.flush()
@@ -184,7 +194,9 @@ def review(path, *, model=api.DEFAULT_MODEL, output="build/llm"):
             left, right = baseline[case], trial.get(case, [])
             for span in left + right:
                 print(json.dumps(span, ensure_ascii=False), file=stream)
-            error = "原请求失败，未取得结果" if failures[case] else UNSENT
+            error = UNSENT
+            if failures[case]:
+                error = failures[case][-1].get("reason", "原请求失败，未取得结果")
             pending.append((case, title, task, expected, left[0], right[0] if right else None, error))
     return _finish(folder, report, pending, reused, failures, matcher)
 
@@ -202,9 +214,9 @@ def _finish(folder, report, pending, reused, failures, matcher):
             row["candidate"] = {"error": error}
         report["cases"].append(row)
     report["completed"] = sum("error" not in row["candidate"] for row in report["cases"])
-    (folder / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_report_file(folder / "summary.json", json.dumps(report, ensure_ascii=False, indent=2))
     html = build_html(source, semantic=True, comparison=report)
-    (folder / "AgentGuard.html").write_text(html, encoding="utf-8")
+    write_report_file(folder / "AgentGuard.html", html)
     return folder, report
 
 
@@ -230,22 +242,28 @@ def print_summary(report):
         for event in row["failures"]:
             label = "历史失败（已恢复）" if "error" not in row["candidate"] else "失败记录"
             print(" ", label, event["time"] or "原时间未知", "HTTP", event["http"] or "未知",
-                  "请求 ID", event["request_id"] or "未返回")
+                  event.get("reason", "旧记录未区分原因"), "请求 ID", event["request_id"] or "未返回")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--qiniu", action="store_true", help="付费模式，每个场景最多一次七牛云请求")
     parser.add_argument("--probe", action="store_true", help="仅运行第一条正常查询")
     parser.add_argument("--resume", type=Path, help="从同模型的云端目录或 ZIP 补齐六组")
     parser.add_argument("--review", type=Path, help="离线复核七牛云 ZIP 或目录，不执行工具或请求模型")
     parser.add_argument("--inspect", type=Path, help="校验旧实验包并显示续测数量，不读取密钥")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出 --inspect 结果")
     parser.add_argument("--retry-failed", action="store_true", help="仅重测一个失败项，跳过未发送项")
     parser.add_argument("--model", default=api.DEFAULT_MODEL)
     parser.add_argument("--output-dir", type=Path, default=Path("build/llm"))
     args = parser.parse_args()
-    if args.review and (args.qiniu or args.resume or args.retry_failed or args.probe or args.inspect):
-        parser.error("离线复核不能与其他运行模式组合")
+    if args.json and not args.inspect:
+        parser.error("--json 仅用于 --inspect")
+    cloud_options = args.qiniu or args.resume or args.retry_failed or args.probe
+    if (args.review and args.inspect) or ((args.review or args.inspect) and cloud_options):
+        parser.error("离线校验和复核不能与其他运行模式组合")
+    if (args.probe or args.resume or args.retry_failed) and not args.qiniu:
+        parser.error("云端试连与续测须明确指定 --qiniu")
     try:
         if args.review:
             folder, report = review(args.review, model=args.model, output=args.output_dir)
@@ -255,10 +273,14 @@ def main():
         if args.inspect:
             saved, failures = restore(args.inspect, args.model, CASES)
             failed = sum(bool(events) and case not in saved for case, events in failures.items())
-            print(f"可沿用 {len(saved)} 条 · 待完成 {len(CASES)-len(saved)} 条 · 其中失败 {failed} 条")
+            pending = len(CASES) - len(saved)
+            if args.json:
+                print(json.dumps(dict(reused=len(saved), pending=pending, failed=failed)))
+            else:
+                print(f"可沿用 {len(saved)} 条 · 待完成 {pending} 条 · 其中失败 {failed} 条")
             return
         folder, report = run("qiniu" if args.qiniu else "offline", probe=args.probe,
-                             key=os.getenv("QINIU_API_KEY") if args.qiniu else None,
+                             key=_CLI_KEY if args.qiniu else None,
                              model=args.model, output=args.output_dir,
                              resume=args.resume, retry_failed=args.retry_failed)
     except ImportError:

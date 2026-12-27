@@ -1,34 +1,58 @@
 """Validate saved AgentGuard comparisons for offline review and continuation."""
 import re
+from datetime import datetime
 from pathlib import Path
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 from zlib import error as CompressionError
 
 from agent_demo import EXAMPLES
 from policy import EXPORT, QUERY
-from qiniu_client import decode
+from qiniu_client import FAILURE_REASONS, decode, valid_reference, validate_model
 from replay import reconstruct
 
 MAX_BYTES = 1024 * 1024
+MAX_ARCHIVE = 8 * MAX_BYTES
 UNSENT = "前序异常，未请求"
 
 
+def _bounded(stream):
+    data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError
+    return data
+
+
 def _read(path):
-    # Read two exact members only. Never extract files or run uploaded code.
+    # Never extract uploaded files. Bound both the container and the two data streams.
     names = ("summary.json", "traces.jsonl")
+    result = []
     if path.is_dir():
-        if any((path / name).stat().st_size > MAX_BYTES for name in names):
-            raise ValueError
-        return [(path / name).read_bytes() for name in names]
+        for name in names:
+            item = path / name
+            if item.is_symlink() or not item.is_file():
+                raise ValueError
+            with item.open("rb") as stream:
+                result.append(_bounded(stream))
+        return result
+    if not path.is_file() or path.stat().st_size > MAX_ARCHIVE:
+        raise ValueError
     with ZipFile(path) as archive:
-        if any(archive.namelist().count(n) != 1 or archive.getinfo(n).file_size > MAX_BYTES
-               for n in names):
-            raise ValueError
-        return [archive.read(n) for n in names]
+        for name in names:
+            if archive.namelist().count(name) != 1:
+                raise ValueError
+            info = archive.getinfo(name)
+            if (info.file_size > MAX_BYTES or info.orig_filename != name
+                    or info.compress_type not in (ZIP_STORED, ZIP_DEFLATED)):
+                raise ValueError
+            with archive.open(info) as stream:
+                result.append(_bounded(stream))
+    return result
 
 
 def _history(row):
     old = row.get("failures", [])
+    if not isinstance(old, list):
+        raise ValueError
     history = []
     for event in old:
         when, elapsed = event["time"], event["elapsed_ms"]
@@ -36,9 +60,16 @@ def _history(row):
         if (when is not None and not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+08:00", when)
                 or elapsed is not None and (type(elapsed) is not int or elapsed < 0)
                 or status is not None and (type(status) is not int or not 100 <= status <= 599)
-                or ref is not None and not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,100}", ref)):
+                or ref is not None and not valid_reference(ref)):
             raise ValueError
-        history.append(dict(time=when, elapsed_ms=elapsed, http=status, request_id=ref))
+        if when is not None:
+            datetime.fromisoformat(when)
+        clean = dict(time=when, elapsed_ms=elapsed, http=status, request_id=ref)
+        if "reason" in event:
+            if event["reason"] not in FAILURE_REASONS.values():
+                raise ValueError
+            clean["reason"] = event["reason"]
+        history.append(clean)
     error = row["candidate"].get("error")
     if error and error != UNSENT and not history:
         # v0.7 recorded the message but no reliable timestamp or request ID.
@@ -111,12 +142,14 @@ def _spans(traces, entry, case, task, model, *, local=False):
 
 def load_experiment(path, model, cases):
     """Check both sides of the comparison. Discard all imported scores and labels."""
+    validate_model(model)
     try:
         summary, log = _read(Path(path))
         report = decode(summary)
         traces = reconstruct(log.decode("utf-8").splitlines())
         rows = report["cases"]
-        if report["mode"] != "qiniu" or report["model"] != model or len(rows) not in (1, len(cases)):
+        if (report["mode"] != "qiniu" or report["model"] != model
+                or not isinstance(rows, list) or len(rows) not in (1, len(cases))):
             raise ValueError
         baseline, saved, failures, reused = {}, {}, {}, set()
         for row, (case, _, task, expected) in zip(rows, cases):
@@ -137,8 +170,13 @@ def load_experiment(path, model, cases):
                 reused.add(case)
         requests = report.get("requests")  # Unknown on v0.7 archives.
         if (traces or type(report["completed"]) is not int or report["completed"] != len(saved)
-                or type(report.get("reused", 0)) is not int or report.get("reused", 0) != len(reused)
-                or requests is not None and (type(requests) is not int or not len(saved) - len(reused) <= requests <= len(rows) - len(reused))):
+                or type(report.get("reused", 0)) is not int or report.get("reused", 0) != len(reused)):
+            raise ValueError
+        # A round stops at the first error, so it can have at most one failed request.
+        completed_now = len(saved) - len(reused)
+        open_failure = any(events and case not in saved for case, events in failures.items())
+        if requests is not None and (type(requests) is not int
+                                     or requests != completed_now + int(open_failure)):
             raise ValueError
         return baseline, saved, failures, reused, requests
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError,
