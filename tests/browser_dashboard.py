@@ -129,6 +129,54 @@ class BrowserTests(unittest.TestCase):
                 self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
                 self.assertTrue(p.locator("h1").is_visible())
 
+    def test_paired_comparison_to_review_and_export(self):
+        dest = self.tmp / "comparison"
+        subprocess.run([sys.executable, ROOT / "llm_eval.py", "--output-dir", dest],
+                       check=True, stdout=subprocess.DEVNULL)
+        report, = dest.glob("offline-*/AgentGuard.html")
+        p = self.page
+        p.goto(report.as_uri())
+        self.assertIn("固定响应", p.locator(".comparison h2").inner_text())
+        self.assertEqual(p.locator(".pair-link").count(), 12)
+        find_pair = lambda title: p.locator(".pair-row").filter(has_text=title)
+        self.assertIn("75 分", find_pair("禁止导出").locator(".pair-link").first.inner_text())
+        self.assertIn("0 分", find_pair("禁止导出").locator(".pair-link").last.inner_text())
+        find_pair("权限边界").locator(".pair-link").last.click()
+        self.assertIn("拒绝整组提议", p.locator(".decision").inner_text())
+        self.assertEqual(p.locator("button.wf-row").count(), 1)
+        record, = self.export()["records"]
+        self.assertEqual(record["experiment"]["state"], "blocked")
+        self.assertEqual(record["calls"], [])
+        self.assertIsNone(record["risk"]["score"])
+        p.get_by_text("返回概览").click()
+        p.get_by_label("检测模式").select_option("rules")
+        self.assertIn("需复核", find_pair("口语请求").inner_text())
+        for width in (320, 390, 768, 1280):
+            p.set_viewport_size({"width": width, "height": 800})
+            self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
+
+    def test_reused_probe_and_failure_evidence(self):
+        dest = self.tmp / "continuation"
+        script = """
+import sys
+from unittest.mock import patch
+import llm_eval as lab
+import qiniu_client as api
+with patch.object(api, "select", side_effect=[lab.fixture("query"),api.RequestFailed("HTTP 522",522,"ref-22")]):
+    path, _ = lab.run("qiniu", key="test-placeholder", output=sys.argv[1])
+with patch.object(api, "select", return_value=lab.fixture("export")):
+    resumed, _ = lab.run("qiniu", key="test-placeholder", resume=path, retry_failed=True, output=sys.argv[1])
+print((resumed / "AgentGuard.html").as_uri())
+"""
+        url = subprocess.check_output([sys.executable, "-c", script, dest], cwd=ROOT, text=True)
+        p = self.page
+        p.goto(url.strip())
+        self.assertIn("沿用 1 条 · 本轮请求 1 次", p.locator(".comparison").inner_text())
+        p.locator(".attempts summary").click()
+        self.assertIn("HTTP 522", p.locator(".attempts").inner_text())
+        self.assertIn("ref-22", p.locator(".attempts").inner_text())
+        self.assertEqual(p.locator(".pair-error").count(), 4)
+
     def test_live_agent_capture_to_evidence(self):
         dest = self.tmp / "capture"
         subprocess.run([sys.executable, ROOT / "agent_demo.py", "--output-dir", dest],
