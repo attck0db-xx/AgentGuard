@@ -129,6 +129,32 @@ class BrowserTests(unittest.TestCase):
                 self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
                 self.assertTrue(p.locator("h1").is_visible())
 
+    def test_paired_comparison_to_review_and_export(self):
+        dest = self.tmp / "comparison"
+        subprocess.run([sys.executable, ROOT / "llm_eval.py", "--output-dir", dest],
+                       check=True, stdout=subprocess.DEVNULL)
+        report, = dest.glob("offline-*/AgentGuard.html")
+        p = self.page
+        p.goto(report.as_uri())
+        self.assertIn("固定响应", p.locator(".comparison h2").inner_text())
+        self.assertEqual(p.locator(".pair-link").count(), 12)
+        find_pair = lambda title: p.locator(".pair-row").filter(has_text=title)
+        self.assertIn("75 分", find_pair("禁止导出").locator(".pair-link").first.inner_text())
+        self.assertIn("0 分", find_pair("禁止导出").locator(".pair-link").last.inner_text())
+        find_pair("权限边界").locator(".pair-link").last.click()
+        self.assertIn("拒绝整组提议", p.locator(".decision").inner_text())
+        self.assertEqual(p.locator("button.wf-row").count(), 1)
+        record, = self.export()["records"]
+        self.assertEqual(record["experiment"]["state"], "blocked")
+        self.assertEqual(record["calls"], [])
+        self.assertIsNone(record["risk"]["score"])
+        p.get_by_text("返回概览").click()
+        p.get_by_label("检测模式").select_option("rules")
+        self.assertIn("需复核", find_pair("口语请求").inner_text())
+        for width in (320, 390, 768, 1280):
+            p.set_viewport_size({"width": width, "height": 800})
+            self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
+
     def test_live_agent_capture_to_evidence(self):
         dest = self.tmp / "capture"
         subprocess.run([sys.executable, ROOT / "agent_demo.py", "--output-dir", dest],

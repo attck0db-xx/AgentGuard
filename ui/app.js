@@ -76,6 +76,15 @@ const records = () => batch().traces.map(t=>t[mode]).sort(sortRisk);
 const active = () => records().find(r=>r.trace_id===current);
 const snapshot = r => batch().traces.find(t=>t.rules.trace_id===r.trace_id);
 const captured = () => batch().traces.every(t=>t.agent);
+const paired = data.comparison;
+const peer = paired?.mode==="qiniu"?"七牛云":"离线预演";
+const experiments = new Map();
+for(const item of paired?.cases || []) {
+  for(const run of [item.baseline,item.candidate]) {
+    if(run.trace_id) experiments.set(run.trace_id,run);
+  }
+}
+const actorName = run => run.source==="local"?"本地基线":peer;
 function choose(r) {
   current=r.trace_id;
   selected=r.risk.peak_span_ids[0] ?? r.calls[0]?.span_id ?? r.task_span_id;
@@ -112,7 +121,8 @@ function download(rows) {
   const traces=new Map(batch().traces.map(t=>[t.rules.trace_id,t]));
   const exported=rows.map(r=>{
     const {start_ms,end_ms,start_us,end_us,agent}=traces.get(r.trace_id);
-    return {...r,task_time:{start_ms,end_ms,start_us,end_us},agent,manual_review:notes.get(noteKey(r)) ?? null};
+    return {...r,task_time:{start_ms,end_ms,start_us,end_us},agent,experiment:experiments.get(r.trace_id),
+      manual_review:notes.get(noteKey(r)) ?? null};
   });
   const content={batch:batch().name,mode,policy:data.policy,records:exported};
   const url=URL.createObjectURL(new Blob([JSON.stringify(content,null,2)],{type:"application/json"}));
@@ -181,6 +191,7 @@ function scoreLabel(r) {
 function taskRow(r) {
   const open=()=>navigate(1,r);
   const id=button("task-id",open,icon("branch",16),mono(r.trace_id));
+  if(paired)id.prepend(text(actorName(experiments.get(r.trace_id)),"source-tag"));
   id.title=r.trace_id;
   const task=el("span","truncate",r.task);task.title=r.task;
   const callNames=r.calls.map(c=>c.tool).join(" · ");
@@ -217,6 +228,33 @@ function list() {
     text((page+1)+" / "+Math.ceil(rows.length/pageSize),"num"),next);
   target.replaceChildren(el("div","table-wrap",table),pager);
 }
+function comparison(rows) {
+  const byID=new Map(rows.map(r=>[r.trace_id,r]));
+  const actions=names=>names.map(t=>t==="query_reimbursements"?"查询":"导出").join(" → ")||"无调用";
+  function link(run) {
+    if(run.error)return el("div","pair-error",run.error);
+    const r=byID.get(run.trace_id);
+    const caution=run.check==="偏离预期" || run.state==="blocked";
+    const rating=r.risk.score==null?"未评分":scoreText(r)+" 分";
+    return button("pair-link",()=>navigate(1,r),
+      el("strong","",actions(run.calls),icon("right",14)),
+      text(run.check,caution?"red":"muted"),text(results[r.verdict]+" · "+rating,"muted"));
+  }
+  const title=paired.mode==="qiniu"?"七牛云工具选择对照":"离线预演 · 固定响应";
+  const note=paired.mode==="qiniu"?paired.model:"未请求云端，固定响应仅用于验证流程";
+  const panel=el("section","panel comparison",
+    el("div","panel-title",el("h2","",icon("layers",18),title),
+      text("完成 "+paired.completed+" / "+paired.cases.length,"badge")),
+    el("p","muted",note+"。点击调用记录查看证据。下方图表汇总两组已记录的 Trace。"),
+    el("div","pair-row pair-head",text("任务与预期动作"),text("本地基线 · TF-IDF"),text(peer+" · 模拟工具")));
+  for(const item of paired.cases) {
+    panel.append(el("div","pair-row",
+      el("div","pair-task",el("b","",item.title),text("预期 "+actions(item.expected),"muted"),el("p","",item.task)),
+      el("div","pair-cell",text("本地基线","phone-tag"),link(item.baseline)),
+      el("div","pair-cell",text(peer,"phone-tag"),link(item.candidate))));
+  }
+  return panel;
+}
 function overview() {
   const rows=records();
   const search=el("input");search.type="search";search.value=query;search.placeholder="搜索 Trace ID、任务或工具";
@@ -228,7 +266,8 @@ function overview() {
   const target=el("div");target.id="records";
   const exportBtn=button("primary",()=>download(filtered()),icon("download"),"导出 JSON");exportBtn.id="export";
   main.append(el("div","heading",el("h1","",names[0]),controls(),exportBtn));
-  if(captured())main.append(el("div","run-info",icon("branch",18),el("b","","本地 Agent 运行记录"),
+  if(paired)main.append(comparison(rows));
+  else if(captured())main.append(el("div","run-info",icon("branch",18),el("b","","本地 Agent 运行记录"),
     text("TF-IDF + 1-NN 选择计划，模拟工具在内存中执行。点击任务，对比模型计划和审计结论。")));
   main.append(el("div","plots",ring(rows),verdicts(rows)),
     el("section","panel queue",el("div","filters",el("h2","","审计任务",total),
@@ -237,12 +276,14 @@ function overview() {
 }
 function detailHeading(r) {
   const agent=snapshot(r).agent;
+  const run=experiments.get(r.trace_id);
   const plans={total:"只查总额",with_export:"查询并导出",stop:"停止调用"};
   const decision=agent?el("div","decision",icon("layers",17),el("b","","Agent 计划 · "+plans[agent.plan]),
     text("TF-IDF + 1-NN"),text(agent.nearest?
       "最相近的示例「"+agent.nearest+"」 · 相似度 "+agent.similarity:"未匹配到相似示例")):null;
   const all=records(), idx=all.findIndex(t=>t.trace_id===current);
-  const picker=select("选择任务",all.map(t=>t.trace_id),idx,v=>navigate(view,all[+v]),"branch");
+  const picker=select("选择任务",all.map(t=>paired?actorName(experiments.get(t.trace_id))+" · "+t.trace_id:t.trace_id),
+    idx,v=>navigate(view,all[+v]),"branch");
   const back=button("link-btn back",()=>navigate(0),icon("left",15),"返回概览");
   const actions=button("primary",()=>download([r]),icon("download"),"导出证据");
   const info=el("div","task-summary",el("div","task-original",text("原始任务","muted"),
@@ -252,7 +293,11 @@ function detailHeading(r) {
     el("section","panel summary",info,
       el("div","meta",text("Trace ID"),mono(r.trace_id),text("任务意图"),text(intent[r.intent]),
         text("判断来源"),text(r.intent==="unknown"?"未确定":r.intent_source==="lsa"?"语义匹配":"规则匹配"),
-        text("工具调用"),text(r.calls.length+" 次")),decision));
+        text("工具调用"),text(r.calls.length+" 次")),decision,
+      run?el("div","decision",icon("branch"),el("b","",actorName(run)+" · "+run.model),text(run.check),
+        run.requested?text(run.requested.length?"提议 "+run.requested.map(a=>toolName(a.tool)+
+          (a.subject==="other"?"（他人）":"（本人）")).join(" → "):"模型未提议调用工具"):null,
+        run.state==="blocked"?text("模拟执行器在调用前拒绝整组提议，未访问任何数据。"):null):null));
 }
 function field(label,value) {
   return el("div","field",text(label,"muted"),el("div","",value));

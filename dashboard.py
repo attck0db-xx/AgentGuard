@@ -52,7 +52,7 @@ def batch(name, source, matcher=None):
     return {"name": name, "traces": traces}
 
 
-def build_html(source=None, *, semantic=False):
+def build_html(source=None, *, semantic=False, comparison=None):
     matcher = None
     if semantic:
         from semantic import Matcher
@@ -64,6 +64,9 @@ def build_html(source=None, *, semantic=False):
         "policy": {"version": POLICY_VERSION, "medium": MEDIUM, "high": HIGH},
         "batches": [batch(name, path, matcher) for name, path in sources],
     }
+    if comparison is not None:
+        report["comparison"] = comparison
+        report["batches"][0]["name"] = "七牛云对照" if comparison["mode"] == "qiniu" else "离线预演"
     # Never interpolate log values into HTML markup or executable JavaScript.
     payload = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
     payload = payload.replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
