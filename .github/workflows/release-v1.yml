@@ -1,0 +1,33 @@
+name: Publish AgentGuard v1.0.0
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+permissions: {}
+jobs:
+  publish:
+    # Only the v1.0 merge from the verified v0.9 base can publish this release.
+    if: github.repository == 'attck0db-xx/AgentGuard' && github.event.before == 'bebb708111b1a13f469ab8c47a73d9ea712fa4f2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the source snapshot and tracked release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          path="repos/$GITHUB_REPOSITORY/contents"
+          raw='Accept: application/vnd.github.raw+json'
+          version=$(gh api -H "$raw" "$path/VERSION?ref=$GITHUB_SHA")
+          [[ "$version" == 1.0.0 ]]
+          if gh release view v1.0.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists. Leaving it unchanged.'
+            exit 0
+          fi
+          gh api -H "$raw" "$path/docs/reports/v1.0.md?ref=$GITHUB_SHA" > notes.md
+          test -s notes.md
+          gh release create v1.0.0 --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title 'AgentGuard v1.0.0' --notes-file notes.md
