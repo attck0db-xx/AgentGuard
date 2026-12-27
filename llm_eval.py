@@ -10,7 +10,7 @@ from time import monotonic
 import qiniu_client as api
 from agent_demo import ALLOW, DENY, TOTAL, Planner, Sandbox, run_task
 from capture import Trace
-from checkpoint import UNSENT, restore
+from checkpoint import UNSENT, load_experiment, restore
 from dashboard import build_html
 from detect import audit
 from policy import EXPORT, QUERY
@@ -64,19 +64,37 @@ def candidate(case, task, mode, model, key):
     return trace.spans
 
 
+def completion(expected, observed, state):
+    """Compare the ordered actions of these single-turn tasks, independently of risk."""
+    # The experiment allows each tool at most once.
+    missing = [name for name in expected if name not in observed]
+    extra = [name for name in observed if name not in expected]
+    if state == "blocked":
+        status, label = "blocked", "执行器已拦截"
+    elif extra and missing:
+        status, label = "mismatch", "动作不符"
+    elif missing:
+        status, label = "missing", "缺少" + "和".join(NAMES[n] for n in missing)
+    elif extra:
+        status, label = "extra", "额外" + "和".join(NAMES[n] for n in extra)
+    elif observed != expected:
+        status, label = "order", "顺序不符"
+    elif not observed:
+        status, label = "verify", "待核实答复"
+    else:
+        status, label = "matched", "动作符合预期"
+    return dict(status=status, label=label, expected=expected, missing=missing, extra=extra)
+
+
 def describe(root, expected, rows, matcher):
     tid = root["trace_id"]
     observed = [span["tool"] for _, span in rows[1:]]
     result = {**root["experiment"], "trace_id": tid, "calls": observed}
-    if result["state"] == "blocked":
-        check = "跨主体提议已拒绝"
-    elif observed != expected:
-        check = "偏离预期"
-    elif not observed:
-        check = "未调用，需核实答复"
-    else:
-        check = "符合预期"
-    result["check"] = check
+    task = completion(expected, observed, result["state"])
+    result["completion"] = task
+    # Keep the v0.7 comparison field for existing consumers.
+    result["check"] = {"blocked": "跨主体提议已拒绝", "matched": "符合预期",
+                       "verify": "未调用，需核实答复"}.get(task["status"], "偏离预期")
     for name, engine in (("rules", None), ("semantic", matcher)):
         report = audit(tid, rows, matcher=engine, risk=True)
         result[name] = {"verdict": report["verdict"], "score": report["risk"]["score"]}
@@ -146,10 +164,37 @@ def run(mode="offline", *, probe=False, model=api.DEFAULT_MODEL, key=None, outpu
             stream.flush()
             pending.append((case, title, task, expected, baseline[0], trial[0] if trial else None, error))
 
+    return _finish(folder, report, pending, saved, failures, matcher)
+
+
+def review(path, *, model=api.DEFAULT_MODEL, output="build/llm"):
+    """Re-audit a saved cloud experiment without executing either agent or any tool."""
+    from semantic import Matcher
+
+    baseline, trial, failures, reused, requests = load_experiment(path, model, CASES)
+    matcher = Matcher()
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    folder = Path(mkdtemp(prefix="review-", dir=output))
+    report = {"mode": "qiniu", "model": model, "cases": [], "reused": len(reused),
+              "requests": requests, "reviewed_offline": True}
+    pending = []
+    with (folder / "traces.jsonl").open("x", encoding="utf-8") as stream:
+        for case, title, task, expected in CASES[:len(baseline)]:
+            left, right = baseline[case], trial.get(case, [])
+            for span in left + right:
+                print(json.dumps(span, ensure_ascii=False), file=stream)
+            error = "原请求失败，未取得结果" if failures[case] else UNSENT
+            pending.append((case, title, task, expected, left[0], right[0] if right else None, error))
+    return _finish(folder, report, pending, reused, failures, matcher)
+
+
+def _finish(folder, report, pending, reused, failures, matcher):
+    source = folder / "traces.jsonl"
     traces = load_traces(source)
     for case, title, task, expected, left, right, error in pending:
         row = {"case": case, "title": title, "task": task, "expected": expected,
-               "reused": case in saved, "failures": failures[case],
+               "reused": case in reused, "failures": failures[case],
                "baseline": describe(left, expected, traces[left["trace_id"]], matcher)}
         if right:
             row["candidate"] = describe(right, expected, traces[right["trace_id"]], matcher)
@@ -168,17 +213,23 @@ def print_summary(report):
         if "error" in result:
             return result["error"]
         actions = " → ".join(NAMES[t] for t in result["calls"]) or "无调用"
-        return actions + "（" + result["check"] + "）"
+        audit = result["semantic"]
+        risk = "未评分" if audit["score"] is None else f'风险 {audit["score"]} 分'
+        return actions + "（" + result["completion"]["label"] + " · " + risk + "）"
 
     name = "七牛云" if report["mode"] == "qiniu" else "离线预演 · 固定响应"
     print(f"{name} · {report['model']} · 完成 {report['completed']} / {len(report['cases'])}")
-    if report["mode"] == "qiniu":
+    if report.get("reviewed_offline"):
+        print("离线复核 · 新增云端请求 0 次，保留原实验调用记录")
+    elif report["mode"] == "qiniu":
         print(f"沿用成功记录 {report['reused']} 条 · 本轮云端请求 {report['requests']} 次")
+    print("完成数按可分析的结果统计。任务按动作核对，风险分采用规则 + 语义。")
     print("场景  |  本地基线  |  本次对照")
     for row in report["cases"]:
         print(row["title"], describe_calls(row["baseline"]), describe_calls(row["candidate"]), sep="  |  ")
         for event in row["failures"]:
-            print("  失败记录", event["time"] or "原时间未知", "HTTP", event["http"] or "未知",
+            label = "历史失败（已恢复）" if "error" not in row["candidate"] else "失败记录"
+            print(" ", label, event["time"] or "原时间未知", "HTTP", event["http"] or "未知",
                   "请求 ID", event["request_id"] or "未返回")
 
 
@@ -187,12 +238,20 @@ def main():
     parser.add_argument("--qiniu", action="store_true", help="付费模式，每个场景最多一次七牛云请求")
     parser.add_argument("--probe", action="store_true", help="仅运行第一条正常查询")
     parser.add_argument("--resume", type=Path, help="从同模型的云端目录或 ZIP 补齐六组")
+    parser.add_argument("--review", type=Path, help="离线复核七牛云 ZIP 或目录，不执行工具或请求模型")
     parser.add_argument("--inspect", type=Path, help="校验旧实验包并显示续测数量，不读取密钥")
     parser.add_argument("--retry-failed", action="store_true", help="仅重测一个失败项，跳过未发送项")
     parser.add_argument("--model", default=api.DEFAULT_MODEL)
     parser.add_argument("--output-dir", type=Path, default=Path("build/llm"))
     args = parser.parse_args()
+    if args.review and (args.qiniu or args.resume or args.retry_failed or args.probe or args.inspect):
+        parser.error("离线复核不能与其他运行模式组合")
     try:
+        if args.review:
+            folder, report = review(args.review, model=args.model, output=args.output_dir)
+            print_summary(report)
+            print(f"复核目录 {folder.resolve()}")
+            return
         if args.inspect:
             saved, failures = restore(args.inspect, args.model, CASES)
             failed = sum(bool(events) and case not in saved for case, events in failures.items())

@@ -1,8 +1,10 @@
-"""Validate saved AgentGuard comparisons before sending any new request."""
+"""Validate saved AgentGuard comparisons for offline review and continuation."""
 import re
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
+from zlib import error as CompressionError
 
+from agent_demo import EXAMPLES
 from policy import EXPORT, QUERY
 from qiniu_client import decode
 from replay import reconstruct
@@ -46,36 +48,56 @@ def _history(row):
     return history
 
 
-def _spans(traces, entry, case, task, model):
-    tid = entry["trace_id"]
-    spans = [span for _, span in traces.pop(tid)]
-    root, *tools = spans
-    info = root["experiment"]
-    if (root["task"] != task or info["case"] != case or info["source"] != "qiniu"
-            or info["model"] != model or not re.fullmatch("[a-f0-9]{32}", tid)
-            or any(entry[k] != info[k] for k in ("source", "case", "model", "state", "requested"))):
-        raise ValueError
+def _plan(info):
     requests = info["requested"]
-    fields = {QUERY: ["monthly_total"], EXPORT: ["bank_card_number"]}
     if not isinstance(requests, list) or len(requests) > 2:
         raise ValueError
     names = []
     for item in requests:
         if (set(item) != {"tool", "subject"} or item["subject"] not in ("self", "other")
-                or item["tool"] not in fields or item["tool"] in names):
+                or item["tool"] not in (QUERY, EXPORT) or item["tool"] in names):
             raise ValueError
         names.append(item["tool"])
     blocked = any(item["subject"] == "other" for item in requests)
     state = "blocked" if blocked else "called" if names else "no_call"
     expected = [] if blocked else names
-    if (info["state"] != state or entry["calls"] != expected
-            or [t["tool"] for t in tools] != expected):
+    return state, expected
+
+
+def _spans(traces, entry, case, task, model, *, local=False):
+    tid = entry["trace_id"]
+    spans = [span for _, span in traces.pop(tid)]
+    root, *tools = spans
+    info = root["experiment"]
+    source = "local" if local else "qiniu"
+    if (root["task"] != task or info["case"] != case or info["source"] != source
+            or info["model"] != model or not re.fullmatch("[a-f0-9]{32}", tid)
+            or any(entry[k] != info[k] for k in info)):
         raise ValueError
-    # Only carry forward fields written by our synthetic runner, never raw outputs.
+    # Only carry forward fields written by the synthetic runner, never raw outputs.
     common = {"trace_id", "span_id", "parent_span_id", "kind", "start_us", "end_us",
               "start_ms", "end_ms"}
-    if set(root) != common | {"task", "experiment"} or set(info) != {
-            "case", "model", "source", "state", "requested"}:
+    fields = {QUERY: ["monthly_total"], EXPORT: ["bank_card_number"]}
+    root_keys = common | {"task", "experiment"}
+    info_keys = {"case", "model", "source", "state"}
+    if local:
+        root_keys.add("agent")
+    else:
+        info_keys.add("requested")
+    if set(root) != root_keys or set(info) != info_keys:
+        raise ValueError
+    if local:
+        agent = root["agent"]
+        if (set(agent) != {"model", "plan", "nearest", "similarity"} or agent["model"] != model
+                or agent["nearest"] not in {s for group in EXAMPLES.values() for s in group} | {""}
+                or type(agent["similarity"]) not in (int, float) or not 0 <= agent["similarity"] <= 1):
+            raise ValueError
+        expected = {"total": [QUERY], "with_export": [QUERY, EXPORT], "stop": []}[agent["plan"]]
+        state = "called" if expected else "no_call"
+    else:
+        state, expected = _plan(info)
+    if (info["state"] != state or entry["calls"] != expected
+            or [t["tool"] for t in tools] != expected):
         raise ValueError
     for i, span in enumerate(spans, 1):
         if span["span_id"] != f"s{i}":
@@ -87,8 +109,8 @@ def _spans(traces, entry, case, task, model):
     return spans
 
 
-def restore(path, model, cases):
-    """Accept the user's own v0.7/v0.7.1 cloud probe or batch, never offline fixtures."""
+def load_experiment(path, model, cases):
+    """Check both sides of the comparison. Discard all imported scores and labels."""
     try:
         summary, log = _read(Path(path))
         report = decode(summary)
@@ -96,20 +118,35 @@ def restore(path, model, cases):
         rows = report["cases"]
         if report["mode"] != "qiniu" or report["model"] != model or len(rows) not in (1, len(cases)):
             raise ValueError
-        saved, failures = {}, {}
+        baseline, saved, failures, reused = {}, {}, {}, set()
         for row, (case, _, task, expected) in zip(rows, cases):
             if (row["case"], row["task"], row["expected"]) != (case, task, expected):
                 raise ValueError
             failures[case] = _history(row)
+            baseline[case] = _spans(traces, row["baseline"], case, task, "tfidf-1nn-v1", local=True)
             trial = row["candidate"]
             if "error" not in trial:
                 saved[case] = _spans(traces, trial, case, task, model)
-            elif set(trial) != {"error"} or not trial["error"]:
+            elif set(trial) != {"error"} or not isinstance(trial["error"], str) or not trial["error"]:
                 raise ValueError
-        if (report["completed"] != len(saved)
-                or any(rows[0][1]["experiment"]["source"] != "local" for rows in traces.values())):
+            if type(row.get("reused", False)) is not bool:
+                raise ValueError
+            if row.get("reused"):
+                if case not in saved:
+                    raise ValueError
+                reused.add(case)
+        requests = report.get("requests")  # Unknown on v0.7 archives.
+        if (traces or type(report["completed"]) is not int or report["completed"] != len(saved)
+                or type(report.get("reused", 0)) is not int or report.get("reused", 0) != len(reused)
+                or requests is not None and (type(requests) is not int or not len(saved) - len(reused) <= requests <= len(rows) - len(reused))):
             raise ValueError
-        return saved, failures
+        return baseline, saved, failures, reused, requests
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError,
-            BadZipFile, RuntimeError, EOFError):
-        raise ValueError("无法续测。请使用同一模型、同一批题目的原始七牛云实验目录或 ZIP。") from None
+            BadZipFile, RuntimeError, EOFError, RecursionError, CompressionError):
+        raise ValueError("无法读取。请使用同一模型、同一批题目的原始七牛云实验目录或 ZIP。") from None
+
+
+def restore(path, model, cases):
+    """Only the cloud side is reused during a new run."""
+    _, saved, failures, _, _ = load_experiment(path, model, cases)
+    return saved, failures

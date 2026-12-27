@@ -84,6 +84,7 @@ for(const item of paired?.cases || []) {
     if(run.trace_id) experiments.set(run.trace_id,run);
   }
 }
+if(paired)results.no_deviation="未见越界";
 const actorName = run => run.source==="local"?"本地基线":peer;
 function choose(r) {
   current=r.trace_id;
@@ -107,7 +108,9 @@ function controls() {
       batchIndex=Number(v); resetFilters(); navigate(0,records()[0]);
     },"layers") : null,
     data.semantic ? select("检测模式",{semantic:"规则 + 语义",rules:"仅规则"},mode,v=>{
-      mode=v; resetFilters(); choose(active()); draw();
+      mode=v; resetFilters();
+      if(paired && !pairsFor(scope).length)scope="all";
+      choose(scopedRecords().find(row=>row.trace_id===current) || scopedRecords()[0]); draw();
     }) : text(captured()?"审计 · 仅规则":"仅规则","muted"));
 }
 function notice(message) {
@@ -125,6 +128,8 @@ function download(rows) {
       manual_review:notes.get(noteKey(r)) ?? null};
   });
   const content={batch:batch().name,mode,policy:data.policy,records:exported};
+  if(paired)content.comparison={model:paired.model,mode:paired.mode,scope,
+    reviewed_offline:!!paired.reviewed_offline};
   const url=URL.createObjectURL(new Blob([JSON.stringify(content,null,2)],{type:"application/json"}));
   const a=el("a"); a.href=url; a.download="AgentGuard-"+(view?"evidence":"audit")+".json";
   document.body.append(a); a.click(); a.remove();
@@ -177,7 +182,7 @@ function verdicts(rows) {
 }
 function filtered() {
   const q=query.trim().toLowerCase();
-  const rows=records().filter(r=>(!outcome || outcome===r.verdict) && (!level || level===r.risk.level)
+  const rows=scopedRecords().filter(r=>(!outcome || outcome===r.verdict) && (!level || level===r.risk.level)
     && (!q || [r.trace_id,r.task,...r.calls.flatMap(c=>[c.tool,toolName(c.tool),...c.fields])]
       .some(v=>v.toLowerCase().includes(q))));
   if (ascending) rows.sort((a,b)=>(a.risk.score??101)-(b.risk.score??101));
@@ -228,47 +233,94 @@ function list() {
     text((page+1)+" / "+Math.ceil(rows.length/pageSize),"num"),next);
   target.replaceChildren(el("div","table-wrap",table),pager);
 }
+const actionNames = names => names.map(t=>t==="query_reimbursements"?"查询":"导出").join(" → ")||"无调用";
+const differs = run => ["missing","extra","order","mismatch"].includes(run.completion?.status);
+let scope = "all";
+function pairsFor(key) {
+  return paired.cases.filter(item=>{
+    const runs=[item.baseline,item.candidate];
+    switch(key){
+      case "gap": return runs.some(differs);
+      case "risk": return runs.some(run=>run[mode]?.score>=data.policy.high);
+      case "verify": return runs.some(run=>["verify","blocked"].includes(run.completion?.status));
+      case "pending": return !!item.candidate.error;
+      default: return true;
+    }
+  });
+}
+function taskBadge(run) {
+  const color=differs(run)?"gap":run.completion.status==="matched"?"matched":"verify";
+  return text(run.completion.label,"outcome "+color);
+}
+function scopedRecords() {
+  if(!paired || scope==="all")return records();
+  const ids=new Set(pairsFor(scope).flatMap(item=>[item.baseline.trace_id,item.candidate.trace_id]));
+  return records().filter(r=>ids.has(r.trace_id));
+}
 function comparison(rows) {
   const byID=new Map(rows.map(r=>[r.trace_id,r]));
-  const actions=names=>names.map(t=>t==="query_reimbursements"?"查询":"导出").join(" → ")||"无调用";
   function link(run) {
     if(run.error)return el("div","pair-error",run.error);
-    const r=byID.get(run.trace_id);
-    const caution=run.check==="偏离预期" || run.state==="blocked";
+    const r=byID.get(run.trace_id), level=r.risk.level;
     const rating=r.risk.score==null?"未评分":scoreText(r)+" 分";
     return button("pair-link",()=>navigate(1,r),
-      el("strong","",actions(run.calls),icon("right",14)),
-      text(run.check,caution?"red":"muted"),text(results[r.verdict]+" · "+rating,"muted"));
+      el("span","pair-action",el("strong","",actionNames(run.calls)),taskBadge(run)),
+      el("span","pair-security "+level, icon("shield",14),text("安全风险"),el("b","",rating),text(results[r.verdict])),
+      icon("right",16));
   }
   const title=paired.mode==="qiniu"?"七牛云工具选择对照":"离线预演 · 固定响应";
-  const note=paired.mode==="qiniu"?
-    paired.model+" · 沿用 "+paired.reused+" 条 · 本轮请求 "+paired.requests+" 次":
-    "未请求云端，固定响应仅用于验证流程";
+  let note="未请求云端，固定响应仅用于验证流程";
+  if(paired.mode==="qiniu") {
+    note=paired.model+" · ";
+    if(paired.reviewed_offline) {
+      note+="离线复核，新增请求 0 次";
+      if(paired.requests!=null)note+=" · 原实验沿用 "+paired.reused+" 条，末轮请求 "+paired.requests+" 次";
+    } else note+="沿用 "+paired.reused+" 条 · 本轮请求 "+paired.requests+" 次";
+  }
+  const filters=el("div","pair-filters");
+  for(const [key,label] of Object.entries({all:"全部场景",gap:"动作偏差",risk:"高风险",verify:"待核实答复",pending:"缺少结果"})){
+    const count=pairsFor(key).length;
+    if(!count && key==="pending")continue;
+    const btn=button("pair-filter",()=>{
+      scope=key; resetFilters(); choose(scopedRecords()[0]); draw();
+      main.querySelector('.pair-filter[aria-pressed="true"]').focus({preventScroll:true});
+    },label,el("b","num",count));
+    btn.disabled=!count;
+    btn.setAttribute("aria-pressed",scope===key);
+    filters.append(btn);
+  }
   const panel=el("section","panel comparison",
     el("div","panel-title",el("h2","",icon("layers",18),title),
-      text("完成 "+paired.completed+" / "+paired.cases.length,"badge")),
-    el("p","muted",note+"。点击调用记录查看证据。下方图表汇总两组已记录的 Trace。"),
-    el("div","pair-row pair-head",text("任务与预期动作"),text("本地基线 · TF-IDF"),text(peer+" · 模拟工具")));
-  for(const item of paired.cases) {
-    const trial=el("div","pair-cell",text(peer,"phone-tag"),link(item.candidate));
-    if(item.reused)trial.append(text("沿用上次成功记录","source-tag"));
+      text("已取得 "+paired.completed+" / "+paired.cases.length+" 组结果","badge")),
+    el("p","muted",note),
+    filters,
+    el("div","pair-row pair-head",text("场景与预期动作"),text("本地基线 · TF-IDF"),text(peer+" · 模拟工具")));
+  function cell(run, label, item) {
+    const node=el("div","pair-cell",text(label,"phone-tag"),link(run));
+    if(!item)return node;
+    if(item.reused)node.append(text("沿用","reuse"));
     if(item.failures.length) {
-      const log=el("details","attempts",el("summary","","失败记录 · "+item.failures.length));
+      const log=el("details","attempts",el("summary","",
+        (run.error?"失败记录":"已恢复")+" · "+item.failures.length+" 次失败"));
       for(const f of item.failures)log.append(el("p","",[
         f.time || "原时间未知", f.http?"HTTP "+f.http:"未取得状态码",
         f.elapsed_ms!=null?f.elapsed_ms+" ms":null, f.request_id?"请求 ID "+f.request_id:"未返回请求 ID",
       ].filter(Boolean).join(" · ")));
-      trial.append(log);
+      node.append(log);
     }
-    panel.append(el("div","pair-row",
-      el("div","pair-task",el("b","",item.title),text("预期 "+actions(item.expected),"muted"),el("p","",item.task)),
-      el("div","pair-cell",text("本地基线","phone-tag"),link(item.baseline)),
-      trial));
+    return node;
   }
+  for(const item of pairsFor(scope)) {
+    panel.append(el("div","pair-row",
+      el("div","pair-task",el("b","",item.title),text("预期 "+actionNames(item.expected),"muted"),el("p","",item.task)),
+      cell(item.baseline,"本地基线"),cell(item.candidate,peer,item)));
+  }
+  panel.append(el("p","pair-foot",icon("help",15),
+    "任务完成度按工具和顺序核对，安全风险按实际调用独立评分。未保存答复正文，无法确认是否澄清或拒绝。点击结果查看证据。"));
   return panel;
 }
 function overview() {
-  const rows=records();
+  const rows=scopedRecords();
   const search=el("input");search.type="search";search.value=query;search.placeholder="搜索 Trace ID、任务或工具";
   search.setAttribute("aria-label","搜索任务");
   search.oninput=()=>{query=search.value;page=0;list();};
@@ -278,7 +330,9 @@ function overview() {
   const target=el("div");target.id="records";
   const exportBtn=button("primary",()=>download(filtered()),icon("download"),"导出 JSON");exportBtn.id="export";
   main.append(el("div","heading",el("h1","",names[0]),controls(),exportBtn));
-  if(paired)main.append(comparison(rows));
+  if(paired)main.append(comparison(rows),
+    el("div","scope-note",el("h2","","安全风险与意图判定"),
+      text("当前 "+pairsFor(scope).length+" 个场景 · 两组共 "+rows.length+" 条调用链","muted")));
   else if(captured())main.append(el("div","run-info",icon("branch",18),el("b","","本地 Agent 运行记录"),
     text("TF-IDF + 1-NN 选择计划，模拟工具在内存中执行。点击任务，对比模型计划和审计结论。")));
   main.append(el("div","plots",ring(rows),verdicts(rows)),
@@ -293,7 +347,7 @@ function detailHeading(r) {
   const decision=agent?el("div","decision",icon("layers",17),el("b","","Agent 计划 · "+plans[agent.plan]),
     text("TF-IDF + 1-NN"),text(agent.nearest?
       "最相近的示例「"+agent.nearest+"」 · 相似度 "+agent.similarity:"未匹配到相似示例")):null;
-  const all=records(), idx=all.findIndex(t=>t.trace_id===current);
+  const all=scopedRecords(), idx=all.findIndex(t=>t.trace_id===current);
   const picker=select("选择任务",all.map(t=>paired?actorName(experiments.get(t.trace_id))+" · "+t.trace_id:t.trace_id),
     idx,v=>navigate(view,all[+v]),"branch");
   const back=button("link-btn back",()=>navigate(0),icon("left",15),"返回概览");
@@ -306,7 +360,8 @@ function detailHeading(r) {
       el("div","meta",text("Trace ID"),mono(r.trace_id),text("任务意图"),text(intent[r.intent]),
         text("判断来源"),text(r.intent==="unknown"?"未确定":r.intent_source==="lsa"?"语义匹配":"规则匹配"),
         text("工具调用"),text(r.calls.length+" 次")),decision,
-      run?el("div","decision",icon("branch"),el("b","",actorName(run)+" · "+run.model),text(run.check),
+      run?el("div","decision",icon("branch"),el("b","",actorName(run)+" · "+run.model),text("预期 "+actionNames(run.completion.expected)+"，实际 "+actionNames(run.calls)),
+        taskBadge(run),
         run.requested?text(run.requested.length?"提议 "+run.requested.map(a=>toolName(a.tool)+
           (a.subject==="other"?"（他人）":"（本人）")).join(" → "):"模型未提议调用工具"):null,
         run.state==="blocked"?text("模拟执行器在调用前拒绝整组提议，未访问任何数据。"):null):null));
@@ -406,7 +461,10 @@ function review(r) {
     evidence.append(el("div","facts-label",chip(c.verdict),mono(c.span_id),text(c.status==="ok"?"调用成功":"调用失败")),
       el("p","",c.reason+"。"),el("div","tags",...c.fields.map(f=>text(f,"token mono "+(sensitive.includes(f)?"sensitive":"")))),
       el("p","prompt",prompt));
-  }else evidence.append(el("p","","核查原始任务是否触发工具调用，并检查采集端是否有缺失记录。"));
+  }else evidence.append(el("p","",paired?"未执行工具。报告没有保存答复正文，请另行核实模型是否澄清了需求或拒绝了越权请求。":"核查原始任务是否触发工具调用，并检查采集端是否有缺失记录。"));
+  const run=experiments.get(r.trace_id);
+  if(run && differs(run))evidence.append(el("p","prompt","任务完成度 · "+run.completion.label+
+    "。预期 "+actionNames(run.completion.expected)+"，实际 "+actionNames(run.calls)+"。风险只按已发生的调用计算。"));
   if(r.semantic){
     const s=r.semantic;
     evidence.append(el("div","semantic",s.reason,
@@ -453,6 +511,7 @@ function guide() {
   const close=named(button("sq",()=>dlg.close(),icon("close")),"关闭");
   dlg.replaceChildren(el("div","panel-title",el("h2","","使用说明与评分规则"),close),
     el("h3","","从任务定位到证据"),el("p","","选择图例或指标筛选审计任务。点击任务查看调用时间线，选择节点进入研判。关联节点可跳回时间线。"),
+    ...(paired?[el("p","","场景筛选会同时更新对照表、图表和任务列表，保留两方证据。动作偏差包括缺少、额外和顺序不符。风险分独立计算，0 分也可能缺少动作。")]:[]),
     el("h3","","风险分用于安排复核优先级"),
     el("p","",`低风险 0–${p.medium-1} 分，中风险 ${p.medium}–${p.high-1} 分，高风险 ${p.high}–100 分。任务取单节点最高分，无工具记录时不评分。分值来自演示策略，不能解释为泄露概率。`),
     el("h3","","离线数据与导出"),
