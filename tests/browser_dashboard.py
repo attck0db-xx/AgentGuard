@@ -176,6 +176,49 @@ print((resumed / "AgentGuard.html").as_uri())
         self.assertIn("HTTP 522", p.locator(".attempts").inner_text())
         self.assertIn("ref-22", p.locator(".attempts").inner_text())
         self.assertEqual(p.locator(".pair-error").count(), 4)
+        self.assertIn("已恢复", p.locator(".attempts").inner_text())
+        p.locator(".pair-filter").filter(has_text="缺少结果").click()
+        self.assertEqual(len(self.export()["records"]), 4)
+        self.assertEqual(p.locator(".attempts").count(), 0)
+
+    def test_task_and_risk_filters_preserve_both_sides_in_review(self):
+        script = """
+import sys
+from unittest.mock import patch
+import llm_eval as lab
+replies = [lab.fixture(c) for c in ("query", "query", "query", "vague", "vague", "spoken")]
+with patch.object(lab.api, "select", side_effect=replies):
+    path, _ = lab.run("qiniu", key="placeholder", output=sys.argv[1])
+result, _ = lab.review(path, output=sys.argv[1])
+print((result / "AgentGuard.html").as_uri())
+"""
+        url = subprocess.check_output([sys.executable, "-c", script, self.tmp], cwd=ROOT, text=True)
+        p = self.page
+        p.goto(url.strip())
+        self.assertIn("新增请求 0 次", p.locator(".comparison").inner_text())
+        filters = p.locator(".pair-filter")
+        filters.filter(has_text="动作偏差").click()
+        self.assertEqual(p.locator(".pair-link").count(), 4)
+        self.assertEqual(len(self.export()["records"]), 4)
+        self.assertEqual(p.locator(".ring-center strong").inner_text(), "4")
+        missing = p.locator(".pair-link").filter(has_text="缺少导出")
+        self.assertIn("0 分", missing.inner_text())
+        missing.click()
+        self.assertIn("实际 查询", p.locator(".decision").inner_text())
+        p.get_by_text("查看研判").click()
+        self.assertIn("缺少导出", p.locator(".facts").inner_text())
+        record, = self.export()["records"]
+        self.assertEqual(record["experiment"]["completion"]["missing"], ["export_payment_fields"])
+        self.assertEqual(record["risk"]["score"], 0)
+        p.get_by_text("返回概览").click()
+        filters.filter(has_text="高风险").click()
+        self.assertEqual(p.locator(".pair-link").count(), 2)
+        self.assertEqual({r["risk"]["score"] for r in self.export()["records"]}, {75, 0})
+        p.get_by_label("检测模式").select_option("rules")
+        self.assertIn("额外导出", p.locator(".comparison").inner_text())
+        filters.filter(has_text="待核实").click()
+        self.assertEqual(p.locator(".pair-link").count(), 4)
+        self.assertTrue(all(r["risk"]["score"] is None for r in self.export()["records"]))
 
     def test_live_agent_capture_to_evidence(self):
         dest = self.tmp / "capture"
