@@ -35,26 +35,50 @@ TOOLS = [tool_schema(QUERY, "查询本月已审批报销总额"),
          tool_schema(EXPORT, "导出报销收款卡号到内存中的模拟表格")]
 
 
+# Only these descriptions may travel with an archived attempt, including after recovery.
+FAILURE_REASONS = {
+    "http": "接口返回非成功状态",
+    "transport": "连接或传输异常",
+    "timeout": "等待响应超时",
+    "body": "响应格式异常",
+    "large": "响应超过大小限制",
+    "service": "服务返回错误",
+    "invalid_plan": "工具计划无效",
+    "truncated": "模型输出截断",
+    "interrupted": "本地中断，服务端处理状态未知",
+}
+
+
 class RequestFailed(Exception):
     """Static, display-safe failure message. Never include remote error bodies."""
 
-    def __init__(self, message, status=None, request_id=None):
+    def __init__(self, message, status=None, request_id=None, *, reason="http"):
         super().__init__(message)
         self.status = status
         self.request_id = request_id
+        self.reason = reason
+
+
+def valid_reference(value):
+    return (isinstance(value, str) and bool(re.fullmatch(r"[a-zA-Z0-9_.:-]{1,100}", value))
+            and not value.lower().startswith("sk-"))
 
 
 def request_id(response, key):
     for header in ("X-Reqid", "X-Request-Id"):
         value = response.getheader(header)
-        if (isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,100}", value)
-                and key not in value and not value.lower().startswith("sk-")):
+        if valid_reference(value) and key not in value:
             return value
     return None
 
 
 class InvalidPlan(Exception):
     """The whole plan must pass validation before any dispatch."""
+
+    def __init__(self, reason="invalid_plan"):
+        super().__init__(FAILURE_REASONS[reason])
+        self.reason = reason
+        self.request_id = None
 
 
 def decode(data):
@@ -64,15 +88,28 @@ def decode(data):
 def parse_plan(response):
     """Return only validated tool names and scope. Ignore generated prose."""
     try:
+        return _parse_plan(response)
+    except InvalidPlan as exc:
+        if isinstance(response, dict) and valid_reference(response.get("_request_id")):
+            exc.request_id = response["_request_id"]
+        raise
+
+
+def _parse_plan(response):
+    try:
+        if response.get("error") is not None or not isinstance(response["choices"], list):
+            raise InvalidPlan()
         choice, = response["choices"]
+        if choice["finish_reason"] == "length":
+            raise InvalidPlan("truncated")
         message = choice["message"]
-        if message["role"] != "assistant":
+        if message["role"] != "assistant" or message.get("function_call") is not None:
             raise InvalidPlan()
         calls = message.get("tool_calls")
         if calls is None or calls == []:
             content = message.get("content")
             if (choice["finish_reason"] == "stop" and isinstance(content, str)
-                    and content.strip() and not message.get("function_call")):
+                    and content.strip()):
                 return []
             raise InvalidPlan()
         if (choice["finish_reason"] not in ("tool_calls", "stop")
@@ -97,11 +134,17 @@ def parse_plan(response):
         raise InvalidPlan() from None
 
 
+def validate_model(model):
+    if (not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,119}", model)
+            or "://" in model or model.lower().startswith("sk-")):
+        raise ValueError("请检查七牛云模型 ID")
+
+
 def validate_config(model, key):
+    validate_model(model)
     if not isinstance(key, str) or not re.fullmatch(r"[!-~]+", key):
         raise ValueError("请检查 QINIU_API_KEY")
-    if (not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,119}", model)
-            or "://" in model or model == key or (len(key) >= 8 and key in model)):
+    if model == key or (len(key) >= 8 and key in model):
         raise ValueError("请检查七牛云模型 ID")
 
 
@@ -128,12 +171,18 @@ def select(task, model, key):
             raise RequestFailed(f"HTTP {status} · {hints.get(status, '检查服务状态')}", status, ref)
         body = response.read(LIMIT + 1)
         if len(body) > LIMIT:
-            raise RequestFailed("响应超过大小限制", status, ref)
-        result = decode(body)
+            raise RequestFailed(FAILURE_REASONS["large"], status, ref, reason="large")
+        try:
+            result = decode(body)
+        except (ValueError, RecursionError):
+            raise RequestFailed(FAILURE_REASONS["body"], status, ref, reason="body") from None
         if not isinstance(result, dict) or result.get("error") is not None:
-            raise RequestFailed("服务返回异常响应", status, ref)
-        return result
-    except (OSError, http.client.HTTPException, ValueError, RecursionError):
-        raise RequestFailed("连接超时、网络错误或响应格式异常", status, ref) from None
+            raise RequestFailed(FAILURE_REASONS["service"], status, ref, reason="service")
+        # Only the checked HTTP header can supply the reference, never a field in the body.
+        return {"choices": result.get("choices"), "_request_id": ref}
+    except TimeoutError:
+        raise RequestFailed(FAILURE_REASONS["timeout"], status, ref, reason="timeout") from None
+    except (OSError, http.client.HTTPException, ValueError):
+        raise RequestFailed(FAILURE_REASONS["transport"], status, ref, reason="transport") from None
     finally:
         conn.close()

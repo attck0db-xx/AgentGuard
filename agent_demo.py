@@ -80,7 +80,7 @@ def run_task(task, planner, tools, *, stream=None):
 
 
 def run_batch(tasks, directory):
-    from dashboard import build_html
+    from dashboard import build_html, write_report_file
     from detect import audit, render
     from replay import load_traces
 
@@ -95,8 +95,7 @@ def run_batch(tasks, directory):
 
     # Re-open the on-disk log. The auditor receives no expected labels or tool results.
     traces = load_traces(source)
-    with report.open("x", encoding="utf-8") as stream:
-        stream.write(build_html(source))
+    write_report_file(report, build_html(source))
     for tid, rows in traces.items():
         render(audit(tid, rows, risk=True))
     print(f"采集日志 {source.resolve()}\n离线报告 {report.resolve()}")
