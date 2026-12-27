@@ -1,4 +1,4 @@
-"""Run the tracked v0.9 form logic with simulated Colab and child processes."""
+"""Run the tracked v1.0 form logic with simulated Colab and child processes."""
 import io
 import json
 import os
@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from qiniu_client import DEFAULT_MODEL
 
 
-BOOK = Path(__file__).resolve().parents[1] / "notebooks/AgentGuard-v0.9.ipynb"
+BOOK = Path(__file__).resolve().parents[1] / "notebooks/AgentGuard-v1.0.ipynb"
 
 
 class NotebookTests(unittest.TestCase):

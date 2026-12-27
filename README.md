@@ -1,4 +1,4 @@
-# AgentGuard
+# AgentGuard v1.0.0
 
 基于 Trace 调用链与任务意图一致性的 AI Agent 异常行为检测研究。
 
@@ -6,9 +6,11 @@
 
 **AgentGuard 分开呈现任务完成度和安全风险。** 在一次六组对照中，Qwen 在明确要求导出时只查询了总额，缺少一个动作，风险为 0 分。本地 Agent 在用户禁止导出时仍调用了导出工具，风险为 75 分。前者要检查任务执行，后者要核查越界行为。
 
-[v0.9 验收记录与排错指南](docs/reports/v0.9.md) · [v0.9 Colab 笔记本](notebooks/AgentGuard-v0.9.ipynb) · [六组实测记录](docs/reports/v0.8.md) · [找回 v0.7 旧包](docs/reports/v0.7.1.md)
+[学习与操作手册](docs/MANUAL.md) · [v1.0 发布说明](docs/reports/v1.0.md) · [在 Colab 打开](https://colab.research.google.com/github/attck0db-xx/AgentGuard/blob/main/notebooks/AgentGuard-v1.0.ipynb)
 
-**已有完整的 6/6 实验包时，无需重跑模型。** v0.9 在读取密钥前检查剩余题目。新实验可区分模型输出截断、工具计划无效、网络异常和本地中断。旧记录缺少的原因不会补填。
+[异常排查](docs/reports/v0.9.md) · [六组实测记录](docs/reports/v0.8.md) · [找回 v0.7 旧包](docs/reports/v0.7.1.md)
+
+**已有完整的 6/6 实验包时，无需重跑模型。** 程序在读取密钥前检查剩余题目。新实验可区分模型输出截断、工具计划无效、网络异常和本地中断。旧记录缺少的原因不会补填。
 
 ## 先看一次离线演示
 
@@ -25,7 +27,7 @@ python3 llm_eval.py
 
 ## 在 Colab 复核旧包或运行新实验
 
-1. 打开 [v0.9 笔记本](notebooks/AgentGuard-v0.9.ipynb)，依次运行第 1、2 步。首次联网获取指定提交和依赖。保留第 3 步默认选项可只做预演。
+1. 打开 [v1.0 笔记本](notebooks/AgentGuard-v1.0.ipynb)，依次运行第 1、2 步。首次联网获取指定提交和依赖。保留第 3 步默认选项可只做预演。
 2. 有自己的七牛云原始 ZIP 时，第 3 步选“导入并离线复核”。上传后直接运行第 4 步即可下载新版报告，无需授权读取密钥。
 3. 需要新请求时才为当前笔记本授权 `QINIU_API_KEY`。首次可选“单条试连”，成功后只重跑第 3 步，选择“六组对照或续测”，最多再请求五次。续测沿用已取得的云端结果，重跑本地基线。每个云端请求都可能计费。
 4. 接口异常会暂停实验。先运行第 4 步保存 ZIP，核对请求日志。仅验证一个失败场景时选“只重测失败项”。历史失败显示“已恢复”时无需再重测该题。
@@ -43,7 +45,7 @@ python3 llm_eval.py --inspect result.zip --json
 
 [运行自动化测试、排查异常与了解限制](docs/reports/v0.9.md)
 
-## 只运行 v0.6 的本地 Agent
+## 只运行本地 Agent
 
 在项目根目录使用 Python 3.12 运行。Agent 和可选语义检测复用同一份依赖。
 
