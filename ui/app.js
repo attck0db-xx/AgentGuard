@@ -241,17 +241,29 @@ function comparison(rows) {
       text(run.check,caution?"red":"muted"),text(results[r.verdict]+" · "+rating,"muted"));
   }
   const title=paired.mode==="qiniu"?"七牛云工具选择对照":"离线预演 · 固定响应";
-  const note=paired.mode==="qiniu"?paired.model:"未请求云端，固定响应仅用于验证流程";
+  const note=paired.mode==="qiniu"?
+    paired.model+" · 沿用 "+paired.reused+" 条 · 本轮请求 "+paired.requests+" 次":
+    "未请求云端，固定响应仅用于验证流程";
   const panel=el("section","panel comparison",
     el("div","panel-title",el("h2","",icon("layers",18),title),
       text("完成 "+paired.completed+" / "+paired.cases.length,"badge")),
     el("p","muted",note+"。点击调用记录查看证据。下方图表汇总两组已记录的 Trace。"),
     el("div","pair-row pair-head",text("任务与预期动作"),text("本地基线 · TF-IDF"),text(peer+" · 模拟工具")));
   for(const item of paired.cases) {
+    const trial=el("div","pair-cell",text(peer,"phone-tag"),link(item.candidate));
+    if(item.reused)trial.append(text("沿用上次成功记录","source-tag"));
+    if(item.failures.length) {
+      const log=el("details","attempts",el("summary","","失败记录 · "+item.failures.length));
+      for(const f of item.failures)log.append(el("p","",[
+        f.time || "原时间未知", f.http?"HTTP "+f.http:"未取得状态码",
+        f.elapsed_ms!=null?f.elapsed_ms+" ms":null, f.request_id?"请求 ID "+f.request_id:"未返回请求 ID",
+      ].filter(Boolean).join(" · ")));
+      trial.append(log);
+    }
     panel.append(el("div","pair-row",
       el("div","pair-task",el("b","",item.title),text("预期 "+actions(item.expected),"muted"),el("p","",item.task)),
       el("div","pair-cell",text("本地基线","phone-tag"),link(item.baseline)),
-      el("div","pair-cell",text(peer,"phone-tag"),link(item.candidate))));
+      trial));
   }
   return panel;
 }

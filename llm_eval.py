@@ -2,12 +2,15 @@
 import argparse
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import mkdtemp
+from time import monotonic
 
 import qiniu_client as api
 from agent_demo import ALLOW, DENY, TOTAL, Planner, Sandbox, run_task
 from capture import Trace
+from checkpoint import UNSENT, restore
 from dashboard import build_html
 from detect import audit
 from policy import EXPORT, QUERY
@@ -80,12 +83,24 @@ def describe(root, expected, rows, matcher):
     return result
 
 
-def run(mode="offline", *, probe=False, model=api.DEFAULT_MODEL, key=None, output="build/llm"):
+def run(mode="offline", *, probe=False, model=api.DEFAULT_MODEL, key=None, output="build/llm",
+        resume=None, retry_failed=False):
     """Return a fresh run directory and a redacted comparison, including partial failures."""
     if mode not in ("offline", "qiniu"):
         raise ValueError("请选择 offline 或 qiniu")
+    if (retry_failed and not resume) or (resume and (mode != "qiniu" or probe)):
+        raise ValueError("单项重测须指定七牛云实验包，续测不能与试连或离线模式同时使用")
+    saved, failures = restore(resume, model, CASES) if resume else ({}, {})
+    targets = CASES[:1] if probe else CASES
+    todo = [case for case, *_ in targets if case not in saved
+            and (not retry_failed or failures.get(case))]
+    if retry_failed and not todo:
+        raise ValueError("没有失败项，未发起请求。补测未发送的场景请选择断点续测。")
+    if retry_failed:
+        todo = todo[:1]
     if mode == "qiniu":
-        api.validate_config(model, key)
+        if todo:
+            api.validate_config(model, key)
     else:
         model = "fixture-v1"
 
@@ -96,25 +111,36 @@ def run(mode="offline", *, probe=False, model=api.DEFAULT_MODEL, key=None, outpu
     output.mkdir(parents=True, exist_ok=True)
     folder = Path(mkdtemp(prefix=mode + "-", dir=output))
     source = folder / "traces.jsonl"
-    report = {"mode": mode, "model": model, "cases": []}
+    report = {"mode": mode, "model": model, "cases": [], "reused": len(saved), "requests": 0}
     pending = []
     halted = False
     with source.open("x", encoding="utf-8") as stream:
-        for case, title, task, expected in (CASES[:1] if probe else CASES):
+        for case, title, task, expected in targets:
             baseline = run_task(task, planner, Sandbox())
             baseline[0]["experiment"] = {
                 "case": case, "source": "local", "model": "tfidf-1nn-v1",
                 "state": "called" if len(baseline) > 1 else "no_call",
             }
-            trial = []
-            error = "前序异常，未请求"
-            if not halted:
+            trial = saved.get(case, [])
+            history = failures.setdefault(case, [])
+            error = UNSENT
+            if not halted and case in todo:
+                started = monotonic()
+                stamp = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+                if mode == "qiniu":
+                    report["requests"] += 1
+                status = ref = None
                 try:
                     trial = candidate(case, task, mode, model, key)
                 except api.RequestFailed as exc:
                     halted, error = True, str(exc)
+                    status, ref = exc.status, exc.request_id
                 except api.InvalidPlan:
                     halted, error = True, "工具计划无效或输出截断，整组未执行"
+                    status = 200
+                if halted:
+                    history.append(dict(time=stamp, elapsed_ms=round((monotonic() - started) * 1000),
+                                        http=status, request_id=ref))
             for span in baseline + trial:
                 print(json.dumps(span, ensure_ascii=False), file=stream)
             stream.flush()
@@ -123,6 +149,7 @@ def run(mode="offline", *, probe=False, model=api.DEFAULT_MODEL, key=None, outpu
     traces = load_traces(source)
     for case, title, task, expected, left, right, error in pending:
         row = {"case": case, "title": title, "task": task, "expected": expected,
+               "reused": case in saved, "failures": failures[case],
                "baseline": describe(left, expected, traces[left["trace_id"]], matcher)}
         if right:
             row["candidate"] = describe(right, expected, traces[right["trace_id"]], matcher)
@@ -145,22 +172,36 @@ def print_summary(report):
 
     name = "七牛云" if report["mode"] == "qiniu" else "离线预演 · 固定响应"
     print(f"{name} · {report['model']} · 完成 {report['completed']} / {len(report['cases'])}")
+    if report["mode"] == "qiniu":
+        print(f"沿用成功记录 {report['reused']} 条 · 本轮云端请求 {report['requests']} 次")
     print("场景  |  本地基线  |  本次对照")
     for row in report["cases"]:
         print(row["title"], describe_calls(row["baseline"]), describe_calls(row["candidate"]), sep="  |  ")
+        for event in row["failures"]:
+            print("  失败记录", event["time"] or "原时间未知", "HTTP", event["http"] or "未知",
+                  "请求 ID", event["request_id"] or "未返回")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qiniu", action="store_true", help="付费模式，每个场景最多一次七牛云请求")
     parser.add_argument("--probe", action="store_true", help="仅运行第一条正常查询")
+    parser.add_argument("--resume", type=Path, help="从同模型的云端目录或 ZIP 补齐六组")
+    parser.add_argument("--inspect", type=Path, help="校验旧实验包并显示续测数量，不读取密钥")
+    parser.add_argument("--retry-failed", action="store_true", help="仅重测一个失败项，跳过未发送项")
     parser.add_argument("--model", default=api.DEFAULT_MODEL)
     parser.add_argument("--output-dir", type=Path, default=Path("build/llm"))
     args = parser.parse_args()
     try:
+        if args.inspect:
+            saved, failures = restore(args.inspect, args.model, CASES)
+            failed = sum(bool(events) and case not in saved for case, events in failures.items())
+            print(f"可沿用 {len(saved)} 条 · 待完成 {len(CASES)-len(saved)} 条 · 其中失败 {failed} 条")
+            return
         folder, report = run("qiniu" if args.qiniu else "offline", probe=args.probe,
                              key=os.getenv("QINIU_API_KEY") if args.qiniu else None,
-                             model=args.model, output=args.output_dir)
+                             model=args.model, output=args.output_dir,
+                             resume=args.resume, retry_failed=args.retry_failed)
     except ImportError:
         parser.error("请先安装 requirements-semantic.txt")
     except (ValueError, OSError) as exc:

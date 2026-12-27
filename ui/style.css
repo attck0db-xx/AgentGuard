@@ -301,6 +301,9 @@ dialog p{color:#59647b;line-height:1.75}
 .pair-link strong{display:flex;align-items:center;color:#4a3ab6;gap:3px}
 .pair-link span:last-child{flex-basis:100%}
 .pair-error{color:#b12b44;font-size:13px}
+.attempts{margin-top:5px;color:#774a19;font-size:12px;overflow-wrap:anywhere}
+.attempts summary{cursor:pointer}
+.attempts p{margin:5px 0}
 .source-tag,.phone-tag{color:#6758bb;font-size:12px;flex:none}
 .phone-tag{display:none}
 @media(max-width:760px){

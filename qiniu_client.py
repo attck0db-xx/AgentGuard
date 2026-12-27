@@ -38,6 +38,20 @@ TOOLS = [tool_schema(QUERY, "查询本月已审批报销总额"),
 class RequestFailed(Exception):
     """Static, display-safe failure message. Never include remote error bodies."""
 
+    def __init__(self, message, status=None, request_id=None):
+        super().__init__(message)
+        self.status = status
+        self.request_id = request_id
+
+
+def request_id(response, key):
+    for header in ("X-Reqid", "X-Request-Id"):
+        value = response.getheader(header)
+        if (isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,100}", value)
+                and key not in value and not value.lower().startswith("sk-")):
+            return value
+    return None
+
 
 class InvalidPlan(Exception):
     """The whole plan must pass validation before any dispatch."""
@@ -101,22 +115,25 @@ def select(task, model, key):
         "tools": TOOLS, "tool_choice": "auto",
     }
     conn = http.client.HTTPSConnection(HOST, timeout=60)
+    status = ref = None
     try:
         conn.request("POST", PATH, body=json.dumps(request).encode("utf-8"),
                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
         response = conn.getresponse()
+        status, ref = response.status, request_id(response, key)
         if response.status != 200:
             hints = {401: "检查密钥", 403: "检查模型权限", 429: "检查额度或限流",
+                     522: "本次未取得模型结果，请核对同一时段的请求日志",
                      400: "检查工具调用支持与模型 ID", 404: "检查模型 ID"}
-            raise RequestFailed(f"HTTP {response.status} · {hints.get(response.status, '检查服务状态')}")
+            raise RequestFailed(f"HTTP {status} · {hints.get(status, '检查服务状态')}", status, ref)
         body = response.read(LIMIT + 1)
         if len(body) > LIMIT:
-            raise RequestFailed("响应超过大小限制")
+            raise RequestFailed("响应超过大小限制", status, ref)
         result = decode(body)
         if not isinstance(result, dict) or result.get("error") is not None:
-            raise RequestFailed("服务返回异常响应")
+            raise RequestFailed("服务返回异常响应", status, ref)
         return result
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
-        raise RequestFailed("连接超时、网络错误或响应格式异常") from None
+        raise RequestFailed("连接超时、网络错误或响应格式异常", status, ref) from None
     finally:
         conn.close()

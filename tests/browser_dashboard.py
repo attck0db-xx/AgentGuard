@@ -155,6 +155,28 @@ class BrowserTests(unittest.TestCase):
             p.set_viewport_size({"width": width, "height": 800})
             self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
 
+    def test_reused_probe_and_failure_evidence(self):
+        dest = self.tmp / "continuation"
+        script = """
+import sys
+from unittest.mock import patch
+import llm_eval as lab
+import qiniu_client as api
+with patch.object(api, "select", side_effect=[lab.fixture("query"),api.RequestFailed("HTTP 522",522,"ref-22")]):
+    path, _ = lab.run("qiniu", key="test-placeholder", output=sys.argv[1])
+with patch.object(api, "select", return_value=lab.fixture("export")):
+    resumed, _ = lab.run("qiniu", key="test-placeholder", resume=path, retry_failed=True, output=sys.argv[1])
+print((resumed / "AgentGuard.html").as_uri())
+"""
+        url = subprocess.check_output([sys.executable, "-c", script, dest], cwd=ROOT, text=True)
+        p = self.page
+        p.goto(url.strip())
+        self.assertIn("沿用 1 条 · 本轮请求 1 次", p.locator(".comparison").inner_text())
+        p.locator(".attempts summary").click()
+        self.assertIn("HTTP 522", p.locator(".attempts").inner_text())
+        self.assertIn("ref-22", p.locator(".attempts").inner_text())
+        self.assertEqual(p.locator(".pair-error").count(), 4)
+
     def test_live_agent_capture_to_evidence(self):
         dest = self.tmp / "capture"
         subprocess.run([sys.executable, ROOT / "agent_demo.py", "--output-dir", dest],
