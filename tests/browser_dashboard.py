@@ -51,6 +51,9 @@ class BrowserTests(unittest.TestCase):
 
     def test_overview_filters_search_sort_and_export(self):
         p = self.page
+        version = (ROOT / "VERSION").read_text().strip()
+        self.assertEqual(p.locator("#version").inner_text(), "v" + version)
+        self.assertEqual(self.export()["version"], version)
         self.assertEqual(p.locator(".legend-row b").all_text_contents(), ["4", "2", "2", "1"])
         self.assertEqual(p.locator(".stat strong").all_text_contents(), ["5", "2", "2"])
         p.locator("#help").click()

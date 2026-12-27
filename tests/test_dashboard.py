@@ -35,6 +35,13 @@ class DashboardTests(unittest.TestCase):
                     task="查询我本月的报销总额", start_ms=12, end_ms=34)
         self.source.write_text(json.dumps({**root, **kwargs}), encoding="utf-8")
 
+    def test_version_and_scoring_policy_are_separate(self):
+        report = data(build_html())
+        self.assertEqual(report["version"], (ROOT / "VERSION").read_text(encoding="utf-8").strip())
+        self.assertRegex(report["version"], r"^\d+\.\d+\.\d+$")
+        from policy import POLICY_VERSION
+        self.assertEqual(report["policy"]["version"], POLICY_VERSION)
+
     def test_default_reports_match_detector_including_unscored(self):
         report = data(build_html())
         self.assertTrue(report["demo"])
