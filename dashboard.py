@@ -11,6 +11,7 @@ from policy import HIGH, MEDIUM, POLICY_VERSION
 from replay import load_traces
 
 ROOT = Path(__file__).resolve().parent
+VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 UI = ROOT / "ui"
 EXAMPLES = ROOT / "examples"
 DEMO = (("报销场景", EXAMPLES / "context.jsonl"),
@@ -60,6 +61,7 @@ def build_html(source=None, *, semantic=False, comparison=None):
         matcher = Matcher()
     sources = DEMO if source is None else [("本地记录", source)]
     report = {
+        "version": VERSION,
         "demo": source is None,
         "semantic": semantic,
         "policy": {"version": POLICY_VERSION, "medium": MEDIUM, "high": HIGH},

@@ -127,7 +127,7 @@ function download(rows) {
     return {...r,task_time:{start_ms,end_ms,start_us,end_us},agent,experiment:experiments.get(r.trace_id),
       manual_review:notes.get(noteKey(r)) ?? null};
   });
-  const content={batch:batch().name,mode,policy:data.policy,records:exported};
+  const content={version:data.version,batch:batch().name,mode,policy:data.policy,records:exported};
   if(paired)content.comparison={model:paired.model,mode:paired.mode,scope,
     reviewed_offline:!!paired.reviewed_offline};
   const url=URL.createObjectURL(new Blob([JSON.stringify(content,null,2)],{type:"application/json"}));
@@ -518,6 +518,7 @@ function guide() {
     el("p","","图表统计整批任务。概览导出当前筛选结果，详情导出当前任务。人工结论按任务和检测模式分别暂存，刷新后清除。文件包含任务原文和字段名，请妥善保存。"));
   dlg.showModal();
 }
+document.getElementById("version").textContent="v"+data.version;
 document.getElementById("help").append(icon("help",20));
 document.getElementById("help").onclick=guide;
 if(data.demo) document.querySelector(".offline").append(" · 模拟数据");
